@@ -47,8 +47,117 @@ class InstitutionalFilterEngine:
             return "EXPLOSIVE_BREAKOUT"
         return "NORMAL"
 
+    def check_ema_extension_guard(
+        self,
+        df_base: pd.DataFrame,
+        direction: str,
+        ema_period: int = 20,
+        max_atr_extension: float = 1.5,
+    ) -> tuple[bool, str]:
+        """Prevents chasing overextended spikes far from the 20 EMA."""
+        if df_base is None or len(df_base) < ema_period + 5:
+            return True, "Insufficient bars for EMA extension check"
+        required_cols = {"High", "Low", "Close"}
+        if not required_cols.issubset(df_base.columns):
+            return True, "Missing OHLC columns; EMA extension check skipped"
+
+        ema_series = df_base["Close"].ewm(span=ema_period, adjust=False).mean()
+        atr_series = (df_base["High"] - df_base["Low"]).rolling(14).mean()
+
+        close_price = float(df_base["Close"].iloc[-1])
+        ema_val = float(ema_series.iloc[-1])
+        atr_val = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+
+        if atr_val <= 0:
+            return True, "Zero ATR; EMA extension check skipped"
+
+        action = direction.upper()
+        if "BUY" in action:
+            extension = (close_price - ema_val) / atr_val
+            if extension > max_atr_extension:
+                return (
+                    False,
+                    f"LATE_EXTENSION: Price {extension:.2f}x ATR above EMA{ema_period} (max {max_atr_extension}x)",
+                )
+        elif "SELL" in action:
+            extension = (ema_val - close_price) / atr_val
+            if extension > max_atr_extension:
+                return (
+                    False,
+                    f"LATE_EXTENSION: Price {extension:.2f}x ATR below EMA{ema_period} (max {max_atr_extension}x)",
+                )
+
+        return True, "Passed EMA Extension Guard"
+
+    def check_structure_clearance(
+        self,
+        df_base: pd.DataFrame,
+        direction: str,
+        swing_lookback: int = 20,
+        min_clearance_atr: float = 0.6,
+    ) -> tuple[bool, str]:
+        """Blocks entries directly into nearby opposing swing highs/lows."""
+        if df_base is None or len(df_base) < swing_lookback + 2:
+            return True, "Insufficient bars for structure clearance check"
+        required_cols = {"High", "Low", "Close"}
+        if not required_cols.issubset(df_base.columns):
+            return True, "Missing OHLC columns; structure check skipped"
+
+        recent_window = df_base.iloc[-(swing_lookback + 1) : -1]
+        swing_high = float(recent_window["High"].max())
+        swing_low = float(recent_window["Low"].min())
+        close_price = float(df_base["Close"].iloc[-1])
+
+        atr_series = (df_base["High"] - df_base["Low"]).rolling(14).mean()
+        atr_val = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+        if atr_val <= 0:
+            return True, "Zero ATR; structure check skipped"
+
+        action = direction.upper()
+        if "BUY" in action:
+            room_to_resistance = (swing_high - close_price) / atr_val
+            if 0 <= room_to_resistance < min_clearance_atr:
+                return (
+                    False,
+                    f"STRUCTURE_BLOCK: Only {room_to_resistance:.2f}x ATR below swing high {swing_high:.5f}",
+                )
+        elif "SELL" in action:
+            room_to_support = (close_price - swing_low) / atr_val
+            if 0 <= room_to_support < min_clearance_atr:
+                return (
+                    False,
+                    f"STRUCTURE_BLOCK: Only {room_to_support:.2f}x ATR above swing low {swing_low:.5f}",
+                )
+
+        return True, "Passed Structure Clearance"
+
+    def check_spread_quality(
+        self,
+        df_base: pd.DataFrame,
+        spread_price: float | None,
+        max_spread_atr_ratio: float = 0.25,
+    ) -> tuple[bool, str]:
+        """Rejects entries when live spread consumes too much of current ATR."""
+        if spread_price is None or spread_price <= 0:
+            return True, "No spread data provided; passed"
+        if df_base is None or len(df_base) < 15 or not {"High", "Low"}.issubset(df_base.columns):
+            return True, "Insufficient bars for spread-ATR ratio"
+
+        atr_series = (df_base["High"] - df_base["Low"]).rolling(14).mean()
+        atr_val = float(atr_series.iloc[-1]) if pd.notna(atr_series.iloc[-1]) else 0.0
+        if atr_val <= 0:
+            return True, "Zero ATR; spread check skipped"
+
+        ratio = spread_price / atr_val
+        if ratio > max_spread_atr_ratio:
+            return (
+                False,
+                f"WIDE_SPREAD: Spread/ATR ratio {ratio:.2f} exceeds {max_spread_atr_ratio:.2f}",
+            )
+        return True, "Passed Spread Quality Gate"
+
     def check_intermarket_correlation(self, symbol: str, direction: str) -> tuple[bool, str]:
-        """Checks correlated macro benchmarks (such as DXY for USD quote/base pairs)."""
+        """Checks correlated macro benchmarks (DXY against USD-quoted majors)."""
         try:
             sym = symbol.upper()
             dir_upper = direction.upper()
@@ -151,6 +260,7 @@ class InstitutionalFilterEngine:
         direction: str,
         df_base: pd.DataFrame,
         row_data: dict[str, Any] | None = None,
+        spread_price: float | None = None,
     ) -> tuple[bool, str, dict[str, Any]]:
         """Runs all institutional filters and returns (passed, reason, metadata)."""
         news_ok, news_reason = self.check_news_sentiment_guard()
@@ -159,7 +269,19 @@ class InstitutionalFilterEngine:
 
         regime = self.check_volatility_regime(df_base)
         if regime == "LOW_VOLATILITY_CHOP":
-            return False, "Blocked by Low Volatility Chop Regime", {}
+            return False, "COUNTER_CHOP: Blocked by Low Volatility Chop Regime", {}
+
+        spread_ok, spread_reason = self.check_spread_quality(df_base, spread_price)
+        if not spread_ok:
+            return False, spread_reason, {}
+
+        ext_ok, ext_reason = self.check_ema_extension_guard(df_base, direction)
+        if not ext_ok:
+            return False, ext_reason, {}
+
+        struct_ok, struct_reason = self.check_structure_clearance(df_base, direction)
+        if not struct_ok:
+            return False, struct_reason, {}
 
         impulse_ok, impulse_reason = self.check_impulse_volume_confirmation(df_base, direction)
         if not impulse_ok:
