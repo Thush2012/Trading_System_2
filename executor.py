@@ -2,20 +2,27 @@ import json
 import logging
 import os
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 from urllib import request as urllib_request
 
 import ccxt
-import MetaTrader5 as mt5
 import pytz
 from dotenv import load_dotenv
 from supabase import Client, create_client
 
 from core.ai_intelligence import AILossDiagnostics, AISetupScorer, generate_ai_weekly_digest
 from core.risk_manager import RiskManager
+
+try:
+    import MetaTrader5 as mt5
+
+    MT5_AVAILABLE = True
+except ImportError:
+    mt5 = None  # type: ignore[assignment]
+    MT5_AVAILABLE = False
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -76,7 +83,7 @@ def send_telegram_message(text: str) -> None:
 def record_telemetry(event: dict[str, Any]) -> None:
     try:
         TELEMETRY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        record = {"timestamp_utc": datetime.now(UTC).isoformat(), **event}
+        record = {"timestamp_utc": datetime.now(timezone.utc).isoformat(), **event}
         with TELEMETRY_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
     except Exception as e:
@@ -93,7 +100,10 @@ def is_execution_window_active(asset_type: str = "FOREX") -> tuple[bool, str]:
 
 
 def check_daily_pnl_limits() -> tuple[bool, str, float]:
-    if not mt5.terminal_info() or not mt5.terminal_info().connected:
+    if not MT5_AVAILABLE or mt5 is None:
+        return True, "OK", 0.0
+    term_info = mt5.terminal_info()
+    if not term_info or not term_info.connected:
         return True, "OK", 0.0
     now = datetime.now()
     start_of_day = datetime.combine(now.date(), dt_time.min)
@@ -114,8 +124,11 @@ def check_daily_pnl_limits() -> tuple[bool, str, float]:
 
 
 def reconcile_closed_mt5_deals() -> None:
+    if not MT5_AVAILABLE or mt5 is None:
+        return
     try:
-        if not mt5.terminal_info() or not mt5.terminal_info().connected:
+        term_info = mt5.terminal_info()
+        if not term_info or not term_info.connected:
             return
         deals = mt5.history_deals_get(datetime.now() - timedelta(days=2), datetime.now())
         if not deals:
@@ -161,7 +174,7 @@ def build_real_weekly_performance_report(
     exchanges_dict: dict[str, Any],
     weekly_target_usd: float = WEEKLY_PROFIT_TARGET_USD,
 ) -> str:
-    now_utc = datetime.now(UTC)
+    now_utc = datetime.now(timezone.utc)
     week_start_utc = now_utc - timedelta(days=7)
     week_start_iso = week_start_utc.isoformat()
 
@@ -179,15 +192,17 @@ def build_real_weekly_performance_report(
         log.error(f"Weekly report Supabase scan count error: {e}")
 
     closed_pnls: list[float] = []
-    try:
-        if mt5.terminal_info() and mt5.terminal_info().connected:
-            deals = mt5.history_deals_get(datetime.now() - timedelta(days=7), datetime.now())
-            if deals:
-                for d in deals:
-                    if d.entry == mt5.DEAL_ENTRY_OUT:
-                        closed_pnls.append(float(d.profit + d.swap + d.commission))
-    except Exception as e:
-        log.error(f"Weekly report MT5 deals error: {e}")
+    if MT5_AVAILABLE and mt5 is not None:
+        try:
+            term_info = mt5.terminal_info()
+            if term_info and term_info.connected:
+                deals = mt5.history_deals_get(datetime.now() - timedelta(days=7), datetime.now())
+                if deals:
+                    for d in deals:
+                        if d.entry == mt5.DEAL_ENTRY_OUT:
+                            closed_pnls.append(float(d.profit + d.swap + d.commission))
+        except Exception as e:
+            log.error(f"Weekly report MT5 deals error: {e}")
 
     since_ms = int(week_start_utc.timestamp() * 1000)
     for ex_name, exchange in exchanges_dict.items():
@@ -233,7 +248,7 @@ def build_real_weekly_performance_report(
 
 
 def check_latency_watchdog(mt5_active: bool) -> bool:
-    if not mt5_active:
+    if not mt5_active or not MT5_AVAILABLE or mt5 is None:
         return True
     terminal_info = mt5.terminal_info()
     if not terminal_info or not terminal_info.connected:
@@ -252,7 +267,8 @@ def check_latency_watchdog(mt5_active: bool) -> bool:
                 success = mt5.initialize()
                 if success and MT5_ACCOUNT and MT5_PASSWORD and MT5_SERVER:
                     mt5.login(login=MT5_ACCOUNT, password=MT5_PASSWORD, server=MT5_SERVER)
-            if success and mt5.terminal_info().connected:
+            reconnected_info = mt5.terminal_info()
+            if success and reconnected_info and reconnected_info.connected:
                 log.info("MT5 Successfully Reconnected!")
                 return True
         except Exception as e:
@@ -298,6 +314,9 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
 
 
 def initialize_mt5() -> bool:
+    if not MT5_AVAILABLE or mt5 is None:
+        log.info("MetaTrader5 library not available on this OS; skipping MT5 initialization.")
+        return False
     if datetime.now(LOCAL_TZ).weekday() >= 5:
         log.info("Weekend guard active. MT5 initialization skipped.")
         return False
@@ -315,16 +334,20 @@ def initialize_mt5() -> bool:
     if not success:
         log.error(f"MT5 initialization failed: {mt5.last_error()}")
         return False
-    if not mt5.terminal_info().trade_allowed:
+    term_info = mt5.terminal_info()
+    if not term_info or not term_info.trade_allowed:
         log.error("Algo Trading is DISABLED in MT5.")
         return False
-    log.info(
-        f"MT5 Connected | Account: {mt5.account_info().login} | Balance: ${mt5.account_info().balance:.2f}"
-    )
+    acc_info = mt5.account_info()
+    login_id = acc_info.login if acc_info else "unknown"
+    balance = acc_info.balance if acc_info else 0.0
+    log.info(f"MT5 Connected | Account: {login_id} | Balance: ${balance:.2f}")
     return True
 
 
 def manage_active_mt5_positions_with_trailing_stop() -> None:
+    if not MT5_AVAILABLE or mt5 is None:
+        return
     try:
         positions = mt5.positions_get()
         if not positions:
@@ -563,6 +586,9 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
 
 
 def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
+    if not MT5_AVAILABLE or mt5 is None:
+        return False, "MT5_NOT_AVAILABLE_ON_PLATFORM"
+
     allowed, window_msg = is_execution_window_active(asset_type="FOREX")
     if not allowed:
         return False, f"WINDOW_LOCK: {window_msg}"
@@ -712,14 +738,11 @@ def run_dual_executor() -> None:
                 manage_active_mt5_positions_with_trailing_stop()
             manage_active_crypto_positions_with_trailing_stop(exchanges_dict)
 
-            res = (
-                supabase.table("trade_signals")
-                .select("*")
-                .eq("status", "PENDING")
-                .order("created_at")
-                .limit(1)
-                .execute()
-            )
+            # Query PENDING signals; when MT5 is inactive on this host, prioritize CRYPTO rows
+            query = supabase.table("trade_signals").select("*").eq("status", "PENDING")
+            if not mt5_active and exchanges_dict:
+                query = query.eq("asset_type", "CRYPTO")
+            res = query.order("created_at").limit(1).execute()
             signals = res.data or []
             for raw_sig in signals:
                 if not isinstance(raw_sig, dict):
@@ -738,7 +761,7 @@ def run_dual_executor() -> None:
 
                 try:
                     created_at = datetime.fromisoformat(str(sig["created_at"]).replace("Z", "+00:00"))
-                    if (datetime.now(UTC) - created_at).total_seconds() > SIGNAL_MAX_AGE_SEC:
+                    if (datetime.now(timezone.utc) - created_at).total_seconds() > SIGNAL_MAX_AGE_SEC:
                         supabase.table("trade_signals").update(
                             {
                                 "status": "EXPIRED",
@@ -758,7 +781,12 @@ def run_dual_executor() -> None:
                 elif mt5_active:
                     success, outcome = execute_forex_order(sig)
                 else:
-                    success, outcome = False, "MT5_NOT_CONNECTED"
+                    # Unlock FOREX signal so a Windows MT5 executor can claim it
+                    supabase.table("trade_signals").update({"status": "PENDING"}).eq(
+                        "id", sig_id
+                    ).execute()
+                    log.info(f"Released FOREX signal #{sig_id} back to PENDING (MT5 inactive here).")
+                    continue
 
                 if not success:
                     log.warning(f"Signal #{sig_id} not executed: {outcome}")
@@ -788,7 +816,7 @@ def run_dual_executor() -> None:
         except KeyboardInterrupt:
             log.info("Stopping executor...")
             send_telegram_message("🛑 Executor stopped.")
-            if mt5_active:
+            if mt5_active and MT5_AVAILABLE and mt5 is not None:
                 mt5.shutdown()
             break
         except Exception as err:

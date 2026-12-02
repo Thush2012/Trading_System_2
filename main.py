@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import pytz
@@ -64,7 +64,8 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     score = 0
     details: dict[str, str] = {}
 
-    utc_now = datetime.now(UTC)
+    # 1. Session Timing Check (24/5 & 24/7 coverage with killzone tagging)
+    utc_now = datetime.now(timezone.utc)
     hour = utc_now.hour
     if 0 <= hour <= 23:
         score += 1
@@ -72,6 +73,7 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["session"] = "LOW_LIQUIDITY_HOUR"
 
+    # 2. Volatility & Choppiness Filter
     adx = float(sig.get("adx", 22.0))
     if adx >= 18.0:
         score += 1
@@ -79,6 +81,7 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["volatility_regime"] = "CHOPPY_OR_RANGING"
 
+    # 3. Higher Timeframe Trend Alignment
     macro_aligned = bool(sig.get("macro_trend_aligned", True))
     if macro_aligned:
         score += 1
@@ -86,6 +89,7 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["htf_alignment"] = "COUNTER_TREND_WARNING"
 
+    # 4. Micro-structure Order Flow Delta Pressure Check
     current_px = float(sig["current_price"])
     high = float(sig.get("high", current_px))
     low = float(sig.get("low", current_px))
@@ -124,7 +128,7 @@ def push_to_supabase(sig: dict[str, Any], institutional_score: int = 0) -> None:
             "tp": float(sig.get("tp", sig.get("tp1", 0.0))),
             "asset_type": asset_type,
             "status": "PENDING",
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
 
         try:
@@ -155,7 +159,7 @@ def record_pro_trader_history(
             "entry_price": float(sig["current_price"]),
             "institutional_score": score,
             "feedback": str(feedback),
-            "created_at": datetime.now(UTC).isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }
         supabase.table("pro_trader_history").insert(history_payload).execute()
         log.info(f"Pro-trader history recorded for {sig['symbol']} in Supabase.")
@@ -169,7 +173,7 @@ def push_candles_to_supabase(sig: dict[str, Any]) -> None:
     try:
         candle_payload = {
             "symbol": sig["symbol"],
-            "timestamp": datetime.now(UTC).isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "open": float(sig.get("open", sig["current_price"])),
             "high": float(sig.get("high", sig["current_price"])),
             "low": float(sig.get("low", sig["current_price"])),
@@ -196,7 +200,9 @@ async def start_web_server() -> None:
     log.info(f"Health check server active on port {port}")
 
 
-async def _safe_send_admin(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup: Any = None) -> None:
+async def _safe_send_admin(
+    context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup: Any = None
+) -> None:
     if not ADMIN_CHAT_ID:
         return
     try:
