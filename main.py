@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from datetime import UTC, datetime
@@ -52,6 +53,9 @@ if SUPABASE_URL and SUPABASE_KEY:
     except Exception as err:
         log.error(f"Supabase initialization error: {err}")
 
+if not ADMIN_CHAT_ID:
+    log.warning("TELEGRAM_CHAT_ID (ADMIN_CHAT_ID) is not set; background alerts will be skipped.")
+
 logging.getLogger("telegram").setLevel(logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -60,7 +64,6 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     score = 0
     details: dict[str, str] = {}
 
-    # 1. Session Timing Check (24/5 & 24/7 coverage with killzone tagging)
     utc_now = datetime.now(UTC)
     hour = utc_now.hour
     if 0 <= hour <= 23:
@@ -69,7 +72,6 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["session"] = "LOW_LIQUIDITY_HOUR"
 
-    # 2. Volatility & Choppiness Filter
     adx = float(sig.get("adx", 22.0))
     if adx >= 18.0:
         score += 1
@@ -77,7 +79,6 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["volatility_regime"] = "CHOPPY_OR_RANGING"
 
-    # 3. Higher Timeframe Trend Alignment
     macro_aligned = bool(sig.get("macro_trend_aligned", True))
     if macro_aligned:
         score += 1
@@ -85,7 +86,6 @@ def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[st
     else:
         details["htf_alignment"] = "COUNTER_TREND_WARNING"
 
-    # 4. Micro-structure Order Flow Delta Pressure Check
     current_px = float(sig["current_price"])
     high = float(sig.get("high", current_px))
     low = float(sig.get("low", current_px))
@@ -142,7 +142,9 @@ def push_to_supabase(sig: dict[str, Any], institutional_score: int = 0) -> None:
         log.error(f"Supabase queue error: {exc}")
 
 
-def record_pro_trader_history(sig: dict[str, Any], score: int, feedback: dict[str, Any] | str) -> None:
+def record_pro_trader_history(
+    sig: dict[str, Any], score: int, feedback: dict[str, Any] | str
+) -> None:
     if not supabase:
         return
     try:
@@ -194,13 +196,25 @@ async def start_web_server() -> None:
     log.info(f"Health check server active on port {port}")
 
 
+async def _safe_send_admin(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup: Any = None) -> None:
+    if not ADMIN_CHAT_ID:
+        return
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=text,
+            parse_mode="Markdown",
+            reply_markup=reply_markup,
+        )
+    except Exception as exc:
+        log.warning(f"Failed to send Telegram message to admin chat: {exc}")
+
+
 async def scheduled_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
-        trade_updates = tracker.evaluate_active_trades()
+        trade_updates = await asyncio.to_thread(tracker.evaluate_active_trades)
         for event in trade_updates:
-            await context.bot.send_message(
-                chat_id=ADMIN_CHAT_ID, text=event["msg"], parse_mode="Markdown"
-            )
+            await _safe_send_admin(context, event["msg"])
 
         report = await global_scanner.scan_all(bypass_cooldown=False, enforce_window=True)
         setup_count = len(report) if report is not None and not report.empty else 0
@@ -218,30 +232,31 @@ async def scheduled_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 }
 
                 institutional_score, confluence_details = evaluate_institutional_confluence(sig)
-                score, feedback = pro_engine.evaluate_market_against_pro_rules(
-                    str(sig["symbol"]), float(sig["current_price"]), indicators
+                score, feedback = await asyncio.to_thread(
+                    pro_engine.evaluate_market_against_pro_rules,
+                    str(sig["symbol"]),
+                    float(sig["current_price"]),
+                    indicators,
                 )
 
                 combined_score = max(score, institutional_score)
-                record_pro_trader_history(
-                    sig, combined_score, f"{feedback} | Confluence: {confluence_details}"
+                await asyncio.to_thread(
+                    record_pro_trader_history,
+                    sig,
+                    combined_score,
+                    f"{feedback} | Confluence: {confluence_details}",
                 )
-                push_candles_to_supabase(sig)
+                await asyncio.to_thread(push_candles_to_supabase, sig)
 
                 if institutional_score >= 2:
-                    await context.bot.send_message(
-                        chat_id=ADMIN_CHAT_ID,
-                        text=format_detailed_signal(sig),
-                        parse_mode="Markdown",
+                    await _safe_send_admin(
+                        context,
+                        format_detailed_signal(sig),
                         reply_markup=get_signal_inline_keyboard(str(sig["symbol"])),
                     )
-                    await context.bot.send_message(
-                        chat_id=ADMIN_CHAT_ID,
-                        text=format_friend_signal(sig),
-                        parse_mode="Markdown",
-                    )
+                    await _safe_send_admin(context, format_friend_signal(sig))
 
-                    push_to_supabase(sig, institutional_score=combined_score)
+                    await asyncio.to_thread(push_to_supabase, sig, combined_score)
                     log.info(
                         f"Signal pushed for {sig['symbol']} with Institutional Score: "
                         f"{institutional_score}/4 | Details: {confluence_details}"
@@ -265,17 +280,17 @@ async def weekly_report_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "📊 *AUTOMATED WEEKLY JOURNALING REPORT*\n\n"
             "• *Status:* Scheduled Friday weekly window active."
         )
-        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=report_msg, parse_mode="Markdown")
+        await _safe_send_admin(context, report_msg)
 
 
 async def daily_pro_evolution_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    pro_tracker.run_daily_evolution_analysis()
-    pro_engine.run_daily_analysis()
+    await asyncio.to_thread(pro_tracker.run_daily_evolution_analysis)
+    await asyncio.to_thread(pro_engine.run_daily_analysis)
 
 
 async def weekend_optimization_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for symbol in ["EURUSD", "USDJPY", "BTCUSDT"]:
-        optimizer.optimize_weekly_parameters(symbol)
+        await asyncio.to_thread(optimizer.optimize_weekly_parameters, symbol)
     log.info("Weekend automated strategy optimization complete across all assets.")
 
 

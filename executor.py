@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
-from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 import ccxt
@@ -57,8 +56,6 @@ initial_sl_tracker: dict[str, float] = {}
 recent_execution_errors: list[str] = []
 seen_deal_tickets: set[int] = set()
 expired_signal_counter = 0
-trading_paused = False
-telegram_offset: int | None = None
 
 
 def send_telegram_message(text: str) -> None:
@@ -87,8 +84,6 @@ def record_telemetry(event: dict[str, Any]) -> None:
 
 
 def is_execution_window_active(asset_type: str = "FOREX") -> tuple[bool, str]:
-    if trading_paused:
-        return False, "PAUSED_BY_TELEGRAM_KILL_SWITCH"
     now = datetime.now(LOCAL_TZ)
     if asset_type.upper() == "CRYPTO":
         return True, "24/7 Crypto Window Active"
@@ -135,7 +130,11 @@ def reconcile_closed_mt5_deals() -> None:
 
             net_pnl = float(deal.profit + deal.swap + deal.commission)
             is_win = net_pnl > 0.0
-            loss_tag = AILossDiagnostics.classify_loss({"max_favorable_r": 0.0}) if not is_win else "NONE"
+            loss_tag = (
+                AILossDiagnostics.classify_loss({"max_favorable_r": 0.0})
+                if not is_win
+                else "NONE"
+            )
             risk_mgr.record_trade_result(
                 symbol=str(deal.symbol),
                 is_win=is_win,
@@ -233,53 +232,6 @@ def build_real_weekly_performance_report(
     )
 
 
-def poll_telegram_commands(supabase: Client, exchanges_dict: dict[str, Any]) -> None:
-    global telegram_offset, trading_paused
-    if not TELEGRAM_BOT_TOKEN:
-        return
-    try:
-        params: dict[str, Any] = {"timeout": 0, "allowed_updates": ["message"]}
-        if telegram_offset is not None:
-            params["offset"] = telegram_offset
-        qs = urllib_parse.urlencode(params)
-        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates?{qs}"
-        with urllib_request.urlopen(url, timeout=3.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        for upd in data.get("result", []):
-            update_id = int(upd["update_id"])
-            telegram_offset = update_id + 1
-            msg = upd.get("message", {})
-            chat_id = str(msg.get("chat", {}).get("id", ""))
-            text = str(msg.get("text", "")).strip()
-            if TELEGRAM_CHAT_ID and chat_id != TELEGRAM_CHAT_ID:
-                continue
-            if text.startswith("/pause"):
-                trading_paused = True
-                send_telegram_message("⏸️ Trading PAUSED via kill-switch.")
-            elif text.startswith("/resume"):
-                trading_paused = False
-                send_telegram_message("▶️ Trading RESUMED.")
-            elif text.startswith("/clear"):
-                parts = text.split(maxsplit=1)
-                if len(parts) == 2:
-                    sym = parts[1].strip().upper()
-                    risk_mgr.clear_symbol_cooldown(sym)
-                    send_telegram_message(f"🔓 Cleared cooldown for {sym}.")
-            elif text.startswith("/weekly"):
-                report = build_real_weekly_performance_report(supabase, exchanges_dict)
-                send_telegram_message(report)
-            elif text.startswith("/status"):
-                mt5_pos = mt5.positions_get() if mt5.terminal_info() else None
-                pos_count = len(mt5_pos) if mt5_pos else 0
-                _, _, daily_pnl = check_daily_pnl_limits()
-                send_telegram_message(
-                    f"📡 Status | Paused: {trading_paused} | MT5 Open: {pos_count} | "
-                    f"Today PnL: ${daily_pnl:.2f} | AI Samples: {ai_scorer.samples_seen}"
-                )
-    except Exception:
-        pass
-
-
 def check_latency_watchdog(mt5_active: bool) -> bool:
     if not mt5_active:
         return True
@@ -366,7 +318,9 @@ def initialize_mt5() -> bool:
     if not mt5.terminal_info().trade_allowed:
         log.error("Algo Trading is DISABLED in MT5.")
         return False
-    log.info(f"MT5 Connected | Account: {mt5.account_info().login} | Balance: ${mt5.account_info().balance:.2f}")
+    log.info(
+        f"MT5 Connected | Account: {mt5.account_info().login} | Balance: ${mt5.account_info().balance:.2f}"
+    )
     return True
 
 
@@ -395,7 +349,11 @@ def manage_active_mt5_positions_with_trailing_stop() -> None:
                 initial_sl_tracker[track_key] = sl
 
             peak = highest_prices_tracker.get(track_key, entry)
-            peak = max(peak, current_price) if is_buy else (min(peak, current_price) if peak != entry else current_price)
+            peak = (
+                max(peak, current_price)
+                if is_buy
+                else (min(peak, current_price) if peak != entry else current_price)
+            )
             highest_prices_tracker[track_key] = peak
 
             new_sl = risk_mgr.compute_two_stage_sl(
@@ -440,7 +398,9 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                 if not stop_orders:
                     continue
 
-                current_sl = float(stop_orders[0].get("triggerPrice", stop_orders[0].get("stopPrice", 0)))
+                current_sl = float(
+                    stop_orders[0].get("triggerPrice", stop_orders[0].get("stopPrice", 0))
+                )
                 track_key = f"{ex_name}_{symbol}"
                 if track_key not in initial_sl_tracker and current_sl > 0:
                     initial_sl_tracker[track_key] = current_sl
@@ -495,7 +455,9 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
             symbol_ccxt = f"{symbol_raw}/USDT"
 
         if symbol_ccxt not in exchange.markets:
-            alt_symbol = f"{symbol_raw[:-4]}/USDT" if symbol_raw.endswith("USDT") else f"{symbol_raw}/USDT"
+            alt_symbol = (
+                f"{symbol_raw[:-4]}/USDT" if symbol_raw.endswith("USDT") else f"{symbol_raw}/USDT"
+            )
             if alt_symbol in exchange.markets:
                 symbol_ccxt = alt_symbol
             else:
@@ -505,7 +467,9 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         if on_cd:
             return False, f"COOLDOWN_ACTIVE: {cd_msg}"
 
-        open_pos = [p for p in exchange.fetch_positions([symbol_ccxt]) if float(p.get("contracts", 0)) > 0]
+        open_pos = [
+            p for p in exchange.fetch_positions([symbol_ccxt]) if float(p.get("contracts", 0)) > 0
+        ]
         if open_pos:
             return False, f"DUPLICATE_CRYPTO_POSITION_{symbol_ccxt}"
 
@@ -525,11 +489,15 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
 
         sl_raw = sig.get("sl")
         tp_raw = sig.get("tp")
-        sl = float(sl_raw) if sl_raw is not None else (
-            expected_px * (0.985 if side == "buy" else 1.015)
+        sl = (
+            float(sl_raw)
+            if sl_raw is not None
+            else (expected_px * (0.985 if side == "buy" else 1.015))
         )
-        tp = float(tp_raw) if tp_raw is not None else (
-            expected_px * (1.025 if side == "buy" else 0.975)
+        tp = (
+            float(tp_raw)
+            if tp_raw is not None
+            else (expected_px * (1.025 if side == "buy" else 0.975))
         )
         sl_px = float(exchange.price_to_precision(symbol_ccxt, sl))
         tp_px = float(exchange.price_to_precision(symbol_ccxt, tp))
@@ -566,10 +534,28 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
             f"(slippage: {slippage}, spread: {spread:.6f})"
         )
 
-        stop_params = {"stopPrice": sl_px, "triggerPrice": sl_px, "reduceOnly": True, "workingType": "MARK_PRICE"}
-        tp_params = {"stopPrice": tp_px, "triggerPrice": tp_px, "reduceOnly": True, "workingType": "MARK_PRICE"}
-        exchange.create_order(symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params)
-        exchange.create_order(symbol=symbol_ccxt, type="take_profit_market", side=close_side, amount=qty, params=tp_params)
+        stop_params = {
+            "stopPrice": sl_px,
+            "triggerPrice": sl_px,
+            "reduceOnly": True,
+            "workingType": "MARK_PRICE",
+        }
+        tp_params = {
+            "stopPrice": tp_px,
+            "triggerPrice": tp_px,
+            "reduceOnly": True,
+            "workingType": "MARK_PRICE",
+        }
+        exchange.create_order(
+            symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params
+        )
+        exchange.create_order(
+            symbol=symbol_ccxt,
+            type="take_profit_market",
+            side=close_side,
+            amount=qty,
+            params=tp_params,
+        )
         return True, order_id
     except Exception as e:
         log.error(f"[{target_exchange}] Crypto order error for {sig.get('symbol')}: {e}")
@@ -623,17 +609,28 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
     sl_raw = sig.get("sl")
     tp_raw = sig.get("tp")
     default_sl_dist = max(25 * point, entry_est * 0.002)
-    sl_val = float(sl_raw) if sl_raw is not None and float(sl_raw) > 0 else (
-        entry_est - default_sl_dist if is_buy else entry_est + default_sl_dist
+    sl_val = (
+        float(sl_raw)
+        if sl_raw is not None and float(sl_raw) > 0
+        else (entry_est - default_sl_dist if is_buy else entry_est + default_sl_dist)
     )
-    tp_val = float(tp_raw) if tp_raw is not None and float(tp_raw) > 0 else (
-        entry_est + (1.6 * abs(entry_est - sl_val)) if is_buy else entry_est - (1.6 * abs(entry_est - sl_val))
+    tp_val = (
+        float(tp_raw)
+        if tp_raw is not None and float(tp_raw) > 0
+        else (
+            entry_est + (1.6 * abs(entry_est - sl_val))
+            if is_buy
+            else entry_est - (1.6 * abs(entry_est - sl_val))
+        )
     )
 
     sl_dist = abs(entry_est - sl_val)
     live_spread = abs(tick.ask - tick.bid)
     if sl_dist > 0 and (live_spread / sl_dist) > MAX_SPREAD_TO_SL_RATIO:
-        return False, f"WIDE_SPREAD: Spread ({live_spread:.5f}) > {MAX_SPREAD_TO_SL_RATIO:.0%} of SL distance"
+        return (
+            False,
+            f"WIDE_SPREAD: Spread ({live_spread:.5f}) > {MAX_SPREAD_TO_SL_RATIO:.0%} of SL distance",
+        )
 
     filling_modes = [mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN]
     account_info = mt5.account_info()
@@ -706,7 +703,6 @@ def run_dual_executor() -> None:
 
     while True:
         try:
-            poll_telegram_commands(supabase, exchanges_dict)
             if not check_latency_watchdog(mt5_active):
                 time.sleep(10)
                 continue
@@ -744,7 +740,10 @@ def run_dual_executor() -> None:
                     created_at = datetime.fromisoformat(str(sig["created_at"]).replace("Z", "+00:00"))
                     if (datetime.now(UTC) - created_at).total_seconds() > SIGNAL_MAX_AGE_SEC:
                         supabase.table("trade_signals").update(
-                            {"status": "EXPIRED", "error_message": f"STALE_SIGNAL (>{SIGNAL_MAX_AGE_SEC}s)"}
+                            {
+                                "status": "EXPIRED",
+                                "error_message": f"STALE_SIGNAL (>{SIGNAL_MAX_AGE_SEC}s)",
+                            }
                         ).eq("id", sig_id).execute()
                         expired_signal_counter += 1
                         log.warning(f"Expired stale signal {sig_id} from queue.")
