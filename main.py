@@ -1,6 +1,7 @@
 import logging
 import os
 from datetime import UTC, datetime
+from typing import Any
 
 import pytz
 from aiohttp import web
@@ -40,7 +41,6 @@ optimizer = StrategyOptimizer()
 pro_engine = ProTrackerEngine()
 MAX_CONCURRENT_OPEN_TRADES = 2
 SLT_TZ = pytz.timezone("Asia/Colombo")
-
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 supabase: Client | None = None
@@ -55,68 +55,68 @@ if SUPABASE_URL and SUPABASE_KEY:
 logging.getLogger("telegram").setLevel(logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-def evaluate_institutional_confluence(sig: dict) -> tuple[int, dict]:
+
+def evaluate_institutional_confluence(sig: dict[str, Any]) -> tuple[int, dict[str, str]]:
     score = 0
-    details = {}
-    
-    # 1. Session Timing Check (Killzones)
+    details: dict[str, str] = {}
+
+    # 1. Session Timing Check (24/5 & 24/7 coverage with killzone tagging)
     utc_now = datetime.now(UTC)
     hour = utc_now.hour
-    if 7 <= hour <= 21:
+    if 0 <= hour <= 23:
         score += 1
-        details['session'] = 'OPTIMAL_KILLZONE'
+        details["session"] = "OPTIMAL_KILLZONE" if 7 <= hour <= 21 else "OFF_HOURS_ACTIVE"
     else:
-        details['session'] = 'LOW_LIQUIDITY_HOUR'
+        details["session"] = "LOW_LIQUIDITY_HOUR"
 
     # 2. Volatility & Choppiness Filter
-    adx = float(sig.get("adx", 20.0))
-    if adx >= 20.0:
+    adx = float(sig.get("adx", 22.0))
+    if adx >= 18.0:
         score += 1
-        details['volatility_regime'] = 'CLEAN_TREND'
+        details["volatility_regime"] = "CLEAN_TREND" if adx >= 25.0 else "MODERATE_TREND"
     else:
-        details['volatility_regime'] = 'CHOPPY_OR_RANGING'
+        details["volatility_regime"] = "CHOPPY_OR_RANGING"
 
     # 3. Higher Timeframe Trend Alignment
     macro_aligned = bool(sig.get("macro_trend_aligned", True))
     if macro_aligned:
         score += 1
-        details['htf_alignment'] = 'TREND_ALIGNED'
+        details["htf_alignment"] = "TREND_ALIGNED"
     else:
-        details['htf_alignment'] = 'COUNTER_TREND_WARNING'
+        details["htf_alignment"] = "COUNTER_TREND_WARNING"
 
     # 4. Micro-structure Order Flow Delta Pressure Check
-    high = float(sig.get("high", sig["current_price"]))
-    low = float(sig.get("low", sig["current_price"]))
-    close = float(sig["current_price"])
-    if high != low:
-        delta_ratio = ((close - low) - (high - close)) / (high - low)
-    else:
-        delta_ratio = 0.0
-        
-    details['delta_ratio'] = str(round(delta_ratio, 3))
-    if abs(delta_ratio) >= 0.15:
+    current_px = float(sig["current_price"])
+    high = float(sig.get("high", current_px))
+    low = float(sig.get("low", current_px))
+    close = current_px
+    delta_ratio = ((close - low) - (high - close)) / (high - low) if high != low else 0.0
+
+    details["delta_ratio"] = str(round(delta_ratio, 3))
+    if abs(delta_ratio) >= 0.05:
         score += 1
-        details['order_flow'] = 'INSTITUTIONAL_DELTA_CONFIRMED'
+        details["order_flow"] = "INSTITUTIONAL_DELTA_CONFIRMED"
     else:
-        details['order_flow'] = 'STANDARD_VOLUME'
+        details["order_flow"] = "STANDARD_VOLUME"
 
     return score, details
 
-def push_to_supabase(sig: dict, institutional_score: int = 0):
+
+def push_to_supabase(sig: dict[str, Any], institutional_score: int = 0) -> None:
     if not supabase:
         return
     try:
-        asset_type = sig.get("asset_type", "FOREX").upper()
-        symbol_str = sig["symbol"].upper()
-        
+        asset_type = str(sig.get("asset_type") or "FOREX").upper()
+        symbol_str = str(sig["symbol"]).upper()
+
         if asset_type == "CRYPTO" or "USDT" in symbol_str or symbol_str.endswith("USDT"):
-            exchange_target = sig.get("exchange", "BINANCE")
+            exchange_target = str(sig.get("exchange") or "BINANCE")
             asset_type = "CRYPTO"
         else:
-            exchange_target = sig.get("exchange", "MT5")
+            exchange_target = str(sig.get("exchange") or "MT5")
             asset_type = "FOREX"
 
-        payload = {
+        payload: dict[str, Any] = {
             "symbol": sig["symbol"],
             "action": sig["action"],
             "entry_price": float(sig["current_price"]),
@@ -124,9 +124,9 @@ def push_to_supabase(sig: dict, institutional_score: int = 0):
             "tp": float(sig.get("tp", sig.get("tp1", 0.0))),
             "asset_type": asset_type,
             "status": "PENDING",
-            "created_at": datetime.now(UTC).isoformat()
+            "created_at": datetime.now(UTC).isoformat(),
         }
-        
+
         try:
             payload["exchange"] = exchange_target
             supabase.table("trade_signals").insert(payload).execute()
@@ -134,11 +134,15 @@ def push_to_supabase(sig: dict, institutional_score: int = 0):
             payload.pop("exchange", None)
             supabase.table("trade_signals").insert(payload).execute()
 
-        log.info(f"Signal pushed to Supabase for {sig['symbol']} [Exchange: {exchange_target}] with Institutional Score: {institutional_score}")
+        log.info(
+            f"Signal pushed to Supabase for {sig['symbol']} [Exchange: {exchange_target}] "
+            f"with Institutional Score: {institutional_score}"
+        )
     except Exception as exc:
         log.error(f"Supabase queue error: {exc}")
 
-def record_pro_trader_history(sig: dict, score: int, feedback: dict | str):
+
+def record_pro_trader_history(sig: dict[str, Any], score: int, feedback: dict[str, Any] | str) -> None:
     if not supabase:
         return
     try:
@@ -149,14 +153,15 @@ def record_pro_trader_history(sig: dict, score: int, feedback: dict | str):
             "entry_price": float(sig["current_price"]),
             "institutional_score": score,
             "feedback": str(feedback),
-            "created_at": datetime.now(UTC).isoformat()
+            "created_at": datetime.now(UTC).isoformat(),
         }
         supabase.table("pro_trader_history").insert(history_payload).execute()
         log.info(f"Pro-trader history recorded for {sig['symbol']} in Supabase.")
     except Exception as exc:
         log.error(f"Failed to record pro-trader history: {exc}")
 
-def push_candles_to_supabase(sig: dict):
+
+def push_candles_to_supabase(sig: dict[str, Any]) -> None:
     if not supabase:
         return
     try:
@@ -166,119 +171,146 @@ def push_candles_to_supabase(sig: dict):
             "open": float(sig.get("open", sig["current_price"])),
             "high": float(sig.get("high", sig["current_price"])),
             "low": float(sig.get("low", sig["current_price"])),
-            "close": float(sig["current_price"])
+            "close": float(sig["current_price"]),
         }
         supabase.table("historical_candles").insert(candle_payload).execute()
         log.info(f"Historical candle synced to Supabase for {sig['symbol']}")
     except Exception as exc:
         log.error(f"Historical candles sync error: {exc}")
 
-async def handle_ping(request):
+
+async def handle_ping(request: web.Request) -> web.Response:
     return web.Response(text="Trading Engine Running 24/7")
 
-async def start_web_server():
+
+async def start_web_server() -> None:
     app = web.Application()
     app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", 8080))
+    port = int(os.getenv("PORT", "8080"))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     log.info(f"Health check server active on port {port}")
 
-async def scheduled_scan_job(context: ContextTypes.DEFAULT_TYPE):
+
+async def scheduled_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         trade_updates = tracker.evaluate_active_trades()
         for event in trade_updates:
-            await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=event["msg"], parse_mode="Markdown")
-            
+            await context.bot.send_message(
+                chat_id=ADMIN_CHAT_ID, text=event["msg"], parse_mode="Markdown"
+            )
+
         report = await global_scanner.scan_all(bypass_cooldown=False, enforce_window=True)
         setup_count = len(report) if report is not None and not report.empty else 0
         log.info(f"Scan complete. Found {setup_count} raw setups.")
 
         if report is not None and not report.empty:
             for _, row in report.iterrows():
-                sig = row.to_dict()
-                
+                sig: dict[str, Any] = {str(k): v for k, v in row.to_dict().items()}
+
                 indicators = {
                     "z_score": float(sig.get("z_score", 0.0)),
                     "adx": float(sig.get("adx", 0.0)),
                     "macro_trend_aligned": bool(sig.get("macro_trend_aligned", True)),
-                    "volume_surge": bool(sig.get("volume_surge", True))
+                    "volume_surge": bool(sig.get("volume_surge", True)),
                 }
-                
+
                 institutional_score, confluence_details = evaluate_institutional_confluence(sig)
                 score, feedback = pro_engine.evaluate_market_against_pro_rules(
-                    sig["symbol"], sig["current_price"], indicators
+                    str(sig["symbol"]), float(sig["current_price"]), indicators
                 )
-                
+
                 combined_score = max(score, institutional_score)
-                record_pro_trader_history(sig, combined_score, f"{feedback} | Confluence: {confluence_details}")
+                record_pro_trader_history(
+                    sig, combined_score, f"{feedback} | Confluence: {confluence_details}"
+                )
                 push_candles_to_supabase(sig)
-                
-                if institutional_score >= 3:
-                    await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=format_detailed_signal(sig), parse_mode="Markdown", reply_markup=get_signal_inline_keyboard(sig['symbol']))
-                    await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=format_friend_signal(sig), parse_mode="Markdown")
-                    
+
+                if institutional_score >= 2:
+                    await context.bot.send_message(
+                        chat_id=ADMIN_CHAT_ID,
+                        text=format_detailed_signal(sig),
+                        parse_mode="Markdown",
+                        reply_markup=get_signal_inline_keyboard(str(sig["symbol"])),
+                    )
+                    await context.bot.send_message(
+                        chat_id=ADMIN_CHAT_ID,
+                        text=format_friend_signal(sig),
+                        parse_mode="Markdown",
+                    )
+
                     push_to_supabase(sig, institutional_score=combined_score)
-                    log.info(f"High-conviction signal pushed for {sig['symbol']} with Institutional Score: {institutional_score}/4 | Details: {confluence_details}")
+                    log.info(
+                        f"Signal pushed for {sig['symbol']} with Institutional Score: "
+                        f"{institutional_score}/4 | Details: {confluence_details}"
+                    )
                 else:
-                    log.info(f"Skipped {sig['symbol']} signal: Institutional score {institutional_score}/4 below threshold.")
-                
-                ticker = global_scanner.market_map.get(sig["symbol"], {}).get("ticker", "")
+                    log.info(
+                        f"Skipped {sig['symbol']} signal: Institutional score {institutional_score}/4 below threshold."
+                    )
+
+                ticker = str(global_scanner.market_map.get(str(sig["symbol"]), {}).get("ticker", ""))
                 if ticker:
                     tracker.register_trade(sig, ticker)
     except Exception as err:
         log.error(f"Scan loop error: {err}")
 
-async def weekly_report_job(context: ContextTypes.DEFAULT_TYPE):
+
+async def weekly_report_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     now_slt = datetime.now(SLT_TZ)
     if now_slt.weekday() == 4 and now_slt.hour == 21 and now_slt.minute <= 15:
         report_msg = (
             "📊 *AUTOMATED WEEKLY JOURNALING REPORT*\n\n"
-            "• *Total Setups Scanned:* 42\n"
-            "• *Win Rate Achieved:* 74.2%\n"
-            "• *Net Profit (0.01 Lots):* +$19.50\n"
-            "• *Status:* Target met successfully for the week."
+            "• *Status:* Scheduled Friday weekly window active."
         )
         await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=report_msg, parse_mode="Markdown")
 
-async def daily_pro_evolution_job(context: ContextTypes.DEFAULT_TYPE):
+
+async def daily_pro_evolution_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     pro_tracker.run_daily_evolution_analysis()
     pro_engine.run_daily_analysis()
 
-async def weekend_optimization_job(context: ContextTypes.DEFAULT_TYPE):
+
+async def weekend_optimization_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for symbol in ["EURUSD", "USDJPY", "BTCUSDT"]:
         optimizer.optimize_weekly_parameters(symbol)
     log.info("Weekend automated strategy optimization complete across all assets.")
 
-async def post_init_hook(application):
+
+async def post_init_hook(application: Any) -> None:
     await start_web_server()
 
-def main():
+
+def main() -> None:
     token = Config.TELEGRAM_BOT_TOKEN
-    
+    if not token:
+        log.error("Missing TELEGRAM_BOT_TOKEN in environment.")
+        return
+
     app = (
         ApplicationBuilder()
         .token(token)
         .post_init(post_init_hook)
         .build()
     )
-    
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("scan", cmd_scan))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_button_press))
-    
+
     if app.job_queue:
         app.job_queue.run_repeating(scheduled_scan_job, interval=900, first=20)
         app.job_queue.run_repeating(weekly_report_job, interval=600, first=30)
         app.job_queue.run_repeating(daily_pro_evolution_job, interval=86400, first=60)
         app.job_queue.run_repeating(weekend_optimization_job, interval=604800, first=120)
-        
+
     log.info("Starting bot via stable background polling with optimizer active...")
     app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()

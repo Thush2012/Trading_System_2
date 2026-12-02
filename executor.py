@@ -39,11 +39,14 @@ BITGET_PASSWORD = os.getenv("BITGET_DEMO_PASSWORD", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-CRYPTO_QTY = 0.001
-MAX_OPEN_POSITIONS = 2
-DAILY_PROFIT_TARGET_USD = 1.00
-DAILY_MAX_LOSS_CAP_USD = -0.75
-WEEKLY_PROFIT_TARGET_USD = 5.00
+CRYPTO_QTY = float(os.getenv("CRYPTO_QTY", "0.01"))
+MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
+DAILY_PROFIT_TARGET_USD = float(os.getenv("DAILY_PROFIT_TARGET_USD", "10.00"))
+DAILY_MAX_LOSS_CAP_USD = float(os.getenv("DAILY_MAX_LOSS_CAP_USD", "-10.00"))
+WEEKLY_PROFIT_TARGET_USD = float(os.getenv("WEEKLY_PROFIT_TARGET_USD", "25.00"))
+MAX_SPREAD_TO_SL_RATIO = float(os.getenv("MAX_SPREAD_TO_SL_RATIO", "0.60"))
+SIGNAL_MAX_AGE_SEC = int(os.getenv("SIGNAL_MAX_AGE_SEC", "1800"))
+
 LOCAL_TZ = pytz.timezone("Asia/Colombo")
 TELEMETRY_PATH = Path("data/execution_telemetry.jsonl")
 
@@ -95,6 +98,8 @@ def is_execution_window_active(asset_type: str = "FOREX") -> tuple[bool, str]:
 
 
 def check_daily_pnl_limits() -> tuple[bool, str, float]:
+    if not mt5.terminal_info() or not mt5.terminal_info().connected:
+        return True, "OK", 0.0
     now = datetime.now()
     start_of_day = datetime.combine(now.date(), dt_time.min)
     deals = mt5.history_deals_get(start_of_day, now)
@@ -114,7 +119,6 @@ def check_daily_pnl_limits() -> tuple[bool, str, float]:
 
 
 def reconcile_closed_mt5_deals() -> None:
-    """Syncs newly closed MT5 deals into RiskManager cooldowns, loss tags, and AISetupScorer."""
     try:
         if not mt5.terminal_info() or not mt5.terminal_info().connected:
             return
@@ -230,7 +234,6 @@ def build_real_weekly_performance_report(
 
 
 def poll_telegram_commands(supabase: Client, exchanges_dict: dict[str, Any]) -> None:
-    """Handles /pause, /resume, /status, /clear <SYMBOL>, and /weekly commands."""
     global telegram_offset, trading_paused
     if not TELEGRAM_BOT_TOKEN:
         return
@@ -476,7 +479,7 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
     if not allowed:
         return False, f"WINDOW_LOCK: {window_msg}"
 
-    target_exchange = str(sig.get("exchange", "BINANCE")).upper()
+    target_exchange = str(sig.get("exchange") or "BINANCE").upper()
     exchange = exchanges_dict.get(target_exchange)
     if not exchange:
         return False, f"EXCHANGE_{target_exchange}_NOT_CONNECTED"
@@ -502,6 +505,10 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         if on_cd:
             return False, f"COOLDOWN_ACTIVE: {cd_msg}"
 
+        open_pos = [p for p in exchange.fetch_positions([symbol_ccxt]) if float(p.get("contracts", 0)) > 0]
+        if open_pos:
+            return False, f"DUPLICATE_CRYPTO_POSITION_{symbol_ccxt}"
+
         ticker = exchange.fetch_ticker(symbol_ccxt)
         bid = float(ticker.get("bid") or 0.0)
         ask = float(ticker.get("ask") or 0.0)
@@ -511,8 +518,21 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         side = "buy" if "BUY" in action else "sell"
         close_side = "sell" if side == "buy" else "buy"
         expected_px = ask if side == "buy" else bid
-        sl = float(sig["sl"])
-        tp = float(sig["tp"])
+
+        market_info = exchange.markets.get(symbol_ccxt, {})
+        min_amt = float(market_info.get("limits", {}).get("amount", {}).get("min") or CRYPTO_QTY)
+        qty = float(exchange.amount_to_precision(symbol_ccxt, max(CRYPTO_QTY, min_amt)))
+
+        sl_raw = sig.get("sl")
+        tp_raw = sig.get("tp")
+        sl = float(sl_raw) if sl_raw is not None else (
+            expected_px * (0.985 if side == "buy" else 1.015)
+        )
+        tp = float(tp_raw) if tp_raw is not None else (
+            expected_px * (1.025 if side == "buy" else 0.975)
+        )
+        sl_px = float(exchange.price_to_precision(symbol_ccxt, sl))
+        tp_px = float(exchange.price_to_precision(symbol_ccxt, tp))
 
         try:
             exchange.set_margin_mode("isolated", symbol_ccxt)
@@ -523,7 +543,7 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         except Exception:
             pass
 
-        order = exchange.create_order(symbol=symbol_ccxt, type="market", side=side, amount=CRYPTO_QTY)
+        order = exchange.create_order(symbol=symbol_ccxt, type="market", side=side, amount=qty)
         order_id = str(order["id"])
         fill_px = float(order.get("average") or order.get("price") or expected_px or 0.0)
         slippage = round(abs(fill_px - expected_px), 6) if (fill_px > 0 and expected_px > 0) else 0.0
@@ -533,6 +553,7 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
                 "venue": target_exchange,
                 "symbol": symbol_ccxt,
                 "side": side,
+                "qty": qty,
                 "expected_price": expected_px,
                 "fill_price": fill_px,
                 "slippage": slippage,
@@ -541,14 +562,14 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
             }
         )
         log.info(
-            f"[{target_exchange}] FILLED: {order_id} {symbol_ccxt} {side} @ {fill_px} "
+            f"[{target_exchange}] FILLED: {order_id} {symbol_ccxt} {side} qty={qty} @ {fill_px} "
             f"(slippage: {slippage}, spread: {spread:.6f})"
         )
 
-        stop_params = {"stopPrice": sl, "triggerPrice": sl, "reduceOnly": True, "workingType": "MARK_PRICE"}
-        tp_params = {"stopPrice": tp, "triggerPrice": tp, "reduceOnly": True, "workingType": "MARK_PRICE"}
-        exchange.create_order(symbol=symbol_ccxt, type="stop_market", side=close_side, amount=CRYPTO_QTY, params=stop_params)
-        exchange.create_order(symbol=symbol_ccxt, type="take_profit_market", side=close_side, amount=CRYPTO_QTY, params=tp_params)
+        stop_params = {"stopPrice": sl_px, "triggerPrice": sl_px, "reduceOnly": True, "workingType": "MARK_PRICE"}
+        tp_params = {"stopPrice": tp_px, "triggerPrice": tp_px, "reduceOnly": True, "workingType": "MARK_PRICE"}
+        exchange.create_order(symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params)
+        exchange.create_order(symbol=symbol_ccxt, type="take_profit_market", side=close_side, amount=qty, params=tp_params)
         return True, order_id
     except Exception as e:
         log.error(f"[{target_exchange}] Crypto order error for {sig.get('symbol')}: {e}")
@@ -564,7 +585,7 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
     if not pnl_allowed:
         return False, pnl_reason
 
-    symbol_raw = str(sig["symbol"])
+    symbol_raw = str(sig["symbol"]).upper()
     on_cd, cd_msg = risk_mgr.is_symbol_on_cooldown(symbol_raw)
     if on_cd:
         return False, f"COOLDOWN_ACTIVE: {cd_msg}"
@@ -577,27 +598,46 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
             break
 
     if not broker_symbol:
-        return False, "SYMBOL_NOT_FOUND"
+        return False, f"SYMBOL_NOT_FOUND_{symbol_raw}"
+
+    pair_positions = mt5.positions_get(symbol=broker_symbol)
+    if pair_positions and len(pair_positions) > 0:
+        return False, f"DUPLICATE_POSITION_{broker_symbol}"
+
+    total_positions = mt5.positions_get()
+    if total_positions and len(total_positions) >= MAX_OPEN_POSITIONS:
+        return False, f"MAX_POSITIONS_REACHED ({len(total_positions)}/{MAX_OPEN_POSITIONS})"
 
     tick = mt5.symbol_info_tick(broker_symbol)
     if not tick:
         return False, "LIVE_TICK_UNAVAILABLE"
 
-    sl_val = float(sig["sl"])
+    sym_info = mt5.symbol_info(broker_symbol)
+    digits = sym_info.digits if sym_info else 5
+    point = sym_info.point if sym_info else 0.00001
+
     action = str(sig["action"]).upper()
     is_buy = "BUY" in action
     entry_est = tick.ask if is_buy else tick.bid
+
+    sl_raw = sig.get("sl")
+    tp_raw = sig.get("tp")
+    default_sl_dist = max(25 * point, entry_est * 0.002)
+    sl_val = float(sl_raw) if sl_raw is not None and float(sl_raw) > 0 else (
+        entry_est - default_sl_dist if is_buy else entry_est + default_sl_dist
+    )
+    tp_val = float(tp_raw) if tp_raw is not None and float(tp_raw) > 0 else (
+        entry_est + (1.6 * abs(entry_est - sl_val)) if is_buy else entry_est - (1.6 * abs(entry_est - sl_val))
+    )
+
     sl_dist = abs(entry_est - sl_val)
     live_spread = abs(tick.ask - tick.bid)
-    if sl_dist > 0 and (live_spread / sl_dist) > 0.35:
-        return False, f"WIDE_SPREAD: Spread ({live_spread:.5f}) > 35% of SL distance"
+    if sl_dist > 0 and (live_spread / sl_dist) > MAX_SPREAD_TO_SL_RATIO:
+        return False, f"WIDE_SPREAD: Spread ({live_spread:.5f}) > {MAX_SPREAD_TO_SL_RATIO:.0%} of SL distance"
 
-    sym_info = mt5.symbol_info(broker_symbol)
-    digits = sym_info.digits if sym_info else 5
     filling_modes = [mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN]
-
     account_info = mt5.account_info()
-    balance = account_info.balance if account_info else 5.0
+    balance = account_info.balance if account_info else 100.0
     dynamic_lot = risk_mgr.calculate_forex_lot_size(balance, entry_est, sl_val)
 
     for _ in range(3):
@@ -614,7 +654,7 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
                 "type": mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL,
                 "price": expected_px,
                 "sl": round(sl_val, digits),
-                "tp": round(float(sig["tp"]), digits),
+                "tp": round(tp_val, digits),
                 "deviation": 50,
                 "magic": 992026,
                 "comment": f"Institutional_{action}",
@@ -702,9 +742,9 @@ def run_dual_executor() -> None:
 
                 try:
                     created_at = datetime.fromisoformat(str(sig["created_at"]).replace("Z", "+00:00"))
-                    if (datetime.now(UTC) - created_at).total_seconds() > 600:
+                    if (datetime.now(UTC) - created_at).total_seconds() > SIGNAL_MAX_AGE_SEC:
                         supabase.table("trade_signals").update(
-                            {"status": "EXPIRED", "error_message": "STALE_SIGNAL (>600s)"}
+                            {"status": "EXPIRED", "error_message": f"STALE_SIGNAL (>{SIGNAL_MAX_AGE_SEC}s)"}
                         ).eq("id", sig_id).execute()
                         expired_signal_counter += 1
                         log.warning(f"Expired stale signal {sig_id} from queue.")
@@ -712,7 +752,8 @@ def run_dual_executor() -> None:
                 except Exception:
                     pass
 
-                asset_type = str(sig.get("asset_type", "FOREX")).upper()
+                log.info(f"Processing locked signal #{sig_id}: {sig.get('symbol')} {sig.get('action')}")
+                asset_type = str(sig.get("asset_type") or "FOREX").upper()
                 if asset_type == "CRYPTO":
                     success, outcome = execute_crypto_order(exchanges_dict, sig)
                 elif mt5_active:
@@ -721,6 +762,7 @@ def run_dual_executor() -> None:
                     success, outcome = False, "MT5_NOT_CONNECTED"
 
                 if not success:
+                    log.warning(f"Signal #{sig_id} not executed: {outcome}")
                     recent_execution_errors.append(outcome)
                     if len(recent_execution_errors) > 5:
                         recent_execution_errors.pop(0)
@@ -732,11 +774,15 @@ def run_dual_executor() -> None:
                 else:
                     recent_execution_errors.clear()
 
-                payload = {
+                payload: dict[str, Any] = {
                     "status": "EXECUTED" if success else "FAILED",
                     "error_message": outcome if not success else None,
-                    "mt5_ticket": outcome if (success and asset_type == "FOREX") else None,
                 }
+                if success and asset_type == "FOREX":
+                    try:
+                        payload["mt5_ticket"] = int(outcome)
+                    except ValueError:
+                        payload["mt5_ticket"] = outcome
                 supabase.table("trade_signals").update(payload).eq("id", sig_id).execute()
 
             time.sleep(3)
