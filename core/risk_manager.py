@@ -13,10 +13,16 @@ class RiskManager:
         max_daily_drawdown_pct: float = 0.03,
         cooldown_seconds: int = 14400,
         state_file: str = "data/risk_state.json",
+        max_forex_lot_size: float = 0.50,
+        min_forex_sl_pips: float = 15.0,
+        max_crypto_notional_pct: float = 0.25,
     ) -> None:
         self.risk_per_trade_pct = risk_per_trade_pct
         self.max_daily_drawdown_pct = max_daily_drawdown_pct
         self.cooldown_duration = cooldown_seconds
+        self.max_forex_lot_size = max_forex_lot_size
+        self.min_forex_sl_pips = min_forex_sl_pips
+        self.max_crypto_notional_pct = max_crypto_notional_pct
         self.state_path = Path(state_file)
         self.loss_streak_tracker: dict[str, int] = {}
         self.cooldown_expiry: dict[str, float] = {}
@@ -57,33 +63,75 @@ class RiskManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _pip_unit_for_symbol(symbol: str = "") -> float:
+        return 0.01 if "JPY" in symbol.upper() else 0.0001
+
+    @staticmethod
+    def _clamp_ai_multiplier(ai_multiplier: float) -> float:
+        return max(0.5, min(1.25, float(ai_multiplier)))
+
     def calculate_forex_lot_size(
         self,
         balance: float,
         entry_price: float,
         sl_price: float,
         pip_value_standard_lot: float = 10.0,
+        symbol: str = "",
+        ai_multiplier: float = 1.0,
+        min_lot_size: float = 0.01,
+        max_lot_size: float | None = None,
+        min_sl_pips: float | None = None,
     ) -> float:
-        dollar_risk = balance * self.risk_per_trade_pct
-        price_distance = abs(entry_price - sl_price)
-        pips_at_risk = price_distance / 0.0001
+        if balance <= 0 or entry_price <= 0 or pip_value_standard_lot <= 0:
+            return min_lot_size
+
+        pip_size = self._pip_unit_for_symbol(symbol)
+        floor_pips = self.min_forex_sl_pips if min_sl_pips is None else max(1.0, float(min_sl_pips))
+        ceiling_lot = (
+            self.max_forex_lot_size if max_lot_size is None else max(min_lot_size, float(max_lot_size))
+        )
+        effective_mult = self._clamp_ai_multiplier(ai_multiplier)
+
+        raw_pips = abs(entry_price - sl_price) / pip_size
+        pips_at_risk = max(raw_pips, floor_pips)
         if pips_at_risk <= 0:
-            return 0.01
-        lot_size = dollar_risk / (pips_at_risk * pip_value_standard_lot)
-        return max(0.01, round(lot_size, 2))
+            return min_lot_size
+
+        dollar_risk = balance * self.risk_per_trade_pct * effective_mult
+        raw_lot = dollar_risk / (pips_at_risk * pip_value_standard_lot)
+        bounded_lot = max(min_lot_size, min(raw_lot, ceiling_lot))
+        return round(bounded_lot, 2)
 
     def calculate_crypto_position_size(
         self,
         balance: float,
         entry_price: float,
         sl_price: float,
+        ai_multiplier: float = 1.0,
+        min_qty: float = 0.001,
+        max_notional_pct: float | None = None,
     ) -> float:
-        dollar_risk = balance * self.risk_per_trade_pct
+        if balance <= 0 or entry_price <= 0:
+            return 0.0
         risk_per_unit = abs(entry_price - sl_price)
         if risk_per_unit <= 0:
             return 0.0
-        quantity = dollar_risk / risk_per_unit
-        return round(quantity, 4)
+
+        effective_mult = self._clamp_ai_multiplier(ai_multiplier)
+        dollar_risk = balance * self.risk_per_trade_pct * effective_mult
+        raw_qty = dollar_risk / risk_per_unit
+
+        notional_cap_pct = (
+            self.max_crypto_notional_pct if max_notional_pct is None else max(0.01, float(max_notional_pct))
+        )
+        max_notional_usd = balance * notional_cap_pct
+        max_qty_by_notional = max_notional_usd / entry_price
+
+        bounded_qty = min(raw_qty, max_qty_by_notional)
+        if bounded_qty < min_qty:
+            return 0.0
+        return round(bounded_qty, 4)
 
     def record_trade_result(
         self,

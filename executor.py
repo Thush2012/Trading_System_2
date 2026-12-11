@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ except ImportError:
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("InstitutionalAdvancedExecutor")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
@@ -46,12 +48,19 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 CRYPTO_QTY = float(os.getenv("CRYPTO_QTY", "0.01"))
+CRYPTO_BASE_RISK_PCT = float(os.getenv("CRYPTO_BASE_RISK_PCT", "0.005"))
+CRYPTO_MAX_NOTIONAL_PCT = float(os.getenv("CRYPTO_MAX_NOTIONAL_PCT", "0.25"))
+FOREX_BASE_RISK_PCT = float(os.getenv("FOREX_BASE_RISK_PCT", "0.005"))
+FOREX_MAX_LOT_CAP = float(os.getenv("FOREX_MAX_LOT_CAP", "0.50"))
+FOREX_MIN_SL_PIPS = float(os.getenv("FOREX_MIN_SL_PIPS", "15.0"))
+
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 DAILY_PROFIT_TARGET_USD = float(os.getenv("DAILY_PROFIT_TARGET_USD", "10.00"))
 DAILY_MAX_LOSS_CAP_USD = float(os.getenv("DAILY_MAX_LOSS_CAP_USD", "-10.00"))
 WEEKLY_PROFIT_TARGET_USD = float(os.getenv("WEEKLY_PROFIT_TARGET_USD", "25.00"))
 MAX_SPREAD_TO_SL_RATIO = float(os.getenv("MAX_SPREAD_TO_SL_RATIO", "0.60"))
 SIGNAL_MAX_AGE_SEC = int(os.getenv("SIGNAL_MAX_AGE_SEC", "1800"))
+BALANCE_SYNC_INTERVAL_SEC = int(os.getenv("BALANCE_SYNC_INTERVAL_SEC", "60"))
 
 LOCAL_TZ = pytz.timezone("Asia/Colombo")
 TELEMETRY_PATH = Path("data/execution_telemetry.jsonl")
@@ -63,6 +72,8 @@ initial_sl_tracker: dict[str, float] = {}
 recent_execution_errors: list[str] = []
 seen_deal_tickets: set[int] = set()
 expired_signal_counter = 0
+last_balance_sync_ts = 0.0
+latest_venue_capital: dict[str, dict[str, float]] = {}
 
 
 def send_telegram_message(text: str) -> None:
@@ -88,6 +99,199 @@ def record_telemetry(event: dict[str, Any]) -> None:
             fh.write(json.dumps(record) + "\n")
     except Exception as e:
         log.warning(f"Telemetry write error: {e}")
+
+
+def _compute_ai_size_multiplier(sig: dict[str, Any]) -> float:
+    """Scale order size gently (0.5x to 1.25x) using AI setup score and confluence."""
+    score = int(sig.get("score") or sig.get("confluence_score") or 2)
+    features = {
+        "adx": float(sig.get("adx") or 26.0),
+        "impulse_ratio": float(sig.get("impulse_ratio") or 1.2),
+        "volume_ratio": float(sig.get("volume_ratio") or 1.1),
+        "ema_extension_atr": float(sig.get("ema_extension_atr") or 0.7),
+        "spread_atr_ratio": float(sig.get("spread_atr_ratio") or 0.05),
+        "trend_aligned": bool(sig.get("trend_aligned", True)),
+    }
+    try:
+        prob = float(ai_scorer.score_setup(features))
+    except Exception:
+        prob = 0.55
+
+    prob_factor = max(0.60, min(1.25, prob / 0.55))
+    score_bonus = 1.10 if score >= 4 else (1.0 if score >= 3 else 0.85)
+    return round(max(0.50, min(1.25, prob_factor * score_bonus)), 3)
+
+
+def _step_decimals(step: float) -> int:
+    if step <= 0:
+        return 2
+    formatted = f"{step:.8f}".rstrip("0").rstrip(".")
+    return len(formatted.split(".")[1]) if "." in formatted else 0
+
+
+def compute_suitable_forex_lot(
+    sym_info: Any,
+    equity: float,
+    entry_price: float,
+    sl_price: float,
+    sig: dict[str, Any],
+) -> float:
+    vol_min = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+    vol_max = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+    vol_step = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
+    tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
+    tick_value = float(
+        getattr(sym_info, "trade_tick_value_loss", 0.0)
+        or getattr(sym_info, "trade_tick_value", 0.0)
+        or 0.0
+    )
+    digits = int(getattr(sym_info, "digits", 5) or 5)
+    point = float(getattr(sym_info, "point", 10 ** -digits) or (10 ** -digits))
+
+    safe_equity = max(float(equity or 0.0), 100.0)
+    pip_size = (10.0 * point) if digits in (3, 5) else point
+    raw_sl_dist = abs(entry_price - sl_price)
+    effective_sl_dist = max(raw_sl_dist, FOREX_MIN_SL_PIPS * pip_size, 10.0 * point)
+
+    ai_mult = _compute_ai_size_multiplier(sig)
+    risk_usd = safe_equity * FOREX_BASE_RISK_PCT * ai_mult
+
+    if tick_size > 0 and tick_value > 0:
+        ticks_at_risk = max(1.0, effective_sl_dist / tick_size)
+        loss_per_lot = ticks_at_risk * tick_value
+        raw_lot = risk_usd / loss_per_lot if loss_per_lot > 0 else vol_min
+    else:
+        try:
+            raw_lot = float(risk_mgr.calculate_forex_lot_size(safe_equity, entry_price, sl_price))
+        except Exception:
+            raw_lot = vol_min
+
+    effective_cap = min(vol_max, FOREX_MAX_LOT_CAP)
+    clamped = max(vol_min, min(raw_lot, effective_cap))
+    stepped = math.floor(clamped / vol_step) * vol_step if vol_step > 0 else clamped
+    return round(max(vol_min, stepped), _step_decimals(vol_step))
+
+
+def compute_suitable_crypto_qty(
+    exchange: Any,
+    symbol_ccxt: str,
+    available_usdt: float,
+    entry_px: float,
+    sl_px: float,
+    sig: dict[str, Any],
+) -> float:
+    market_info = exchange.markets.get(symbol_ccxt, {})
+    min_amt = float(market_info.get("limits", {}).get("amount", {}).get("min") or CRYPTO_QTY)
+    max_amt = float(market_info.get("limits", {}).get("amount", {}).get("max") or 1_000_000.0)
+
+    if entry_px <= 0 or available_usdt <= 0:
+        return float(exchange.amount_to_precision(symbol_ccxt, max(CRYPTO_QTY, min_amt)))
+
+    ai_mult = _compute_ai_size_multiplier(sig)
+    risk_usd = available_usdt * CRYPTO_BASE_RISK_PCT * ai_mult
+    sl_dist = max(abs(entry_px - sl_px), entry_px * 0.005)
+    risk_based_qty = risk_usd / sl_dist
+
+    max_notional_usd = available_usdt * CRYPTO_MAX_NOTIONAL_PCT
+    max_qty_by_capital = max_notional_usd / entry_px
+
+    target_qty = max(CRYPTO_QTY, min_amt, min(risk_based_qty, max_qty_by_capital, max_amt))
+    return float(exchange.amount_to_precision(symbol_ccxt, target_qty))
+
+
+def sync_and_report_capital(
+    supabase: Client,
+    mt5_active: bool,
+    exchanges_dict: dict[str, Any],
+    send_report: bool = False,
+) -> dict[str, dict[str, float]]:
+    global latest_venue_capital, last_balance_sync_ts
+    now_utc_iso = datetime.now(timezone.utc).isoformat()
+    snapshots: dict[str, dict[str, float]] = {}
+
+    if mt5_active and MT5_AVAILABLE and mt5 is not None:
+        try:
+            acc = mt5.account_info()
+            if acc:
+                snapshots["MT5"] = {
+                    "balance": round(float(acc.balance), 2),
+                    "equity": round(float(acc.equity), 2),
+                    "free_margin": round(float(acc.margin_free), 2),
+                }
+                supabase.table("venue_balances").upsert(
+                    {
+                        "venue": "MT5",
+                        "asset_type": "FOREX",
+                        "currency": str(acc.currency or "USD"),
+                        **snapshots["MT5"],
+                        "updated_at": now_utc_iso,
+                    }
+                ).execute()
+        except Exception as e:
+            log.warning(f"MT5 balance sync error: {e}")
+
+    for ex_name, exchange in exchanges_dict.items():
+        try:
+            bal = exchange.fetch_balance()
+            usdt_info = bal.get("USDT") if isinstance(bal, dict) else {}
+            total_dict = bal.get("total") if isinstance(bal, dict) else {}
+            free_dict = bal.get("free") if isinstance(bal, dict) else {}
+
+            total_val = float(
+                (usdt_info or {}).get("total")
+                or (total_dict or {}).get("USDT")
+                or 0.0
+            )
+            free_val = float(
+                (usdt_info or {}).get("free")
+                or (free_dict or {}).get("USDT")
+                or total_val
+            )
+            snapshots[ex_name] = {
+                "balance": round(total_val, 2),
+                "equity": round(total_val, 2),
+                "free_margin": round(free_val, 2),
+            }
+            supabase.table("venue_balances").upsert(
+                {
+                    "venue": ex_name,
+                    "asset_type": "CRYPTO",
+                    "currency": "USDT",
+                    **snapshots[ex_name],
+                    "updated_at": now_utc_iso,
+                }
+            ).execute()
+        except Exception as e:
+            log.warning(f"{ex_name} balance sync error: {e}")
+
+    if snapshots:
+        latest_venue_capital.update(snapshots)
+    last_balance_sync_ts = time.monotonic()
+
+    if send_report:
+        try:
+            rows = supabase.table("venue_balances").select("*").execute().data or []
+        except Exception:
+            rows = []
+        by_venue = {str(r.get("venue", "")).upper(): r for r in rows if isinstance(r, dict)}
+        lines = ["💼 Multi-Exchange Executor Online — Capital Snapshot:"]
+        for venue in ("MT5", "BINANCE", "BITGET"):
+            if venue in by_venue:
+                row = by_venue[venue]
+                lines.append(
+                    f"• {venue}: ${float(row.get('equity') or 0.0):,.2f} {row.get('currency') or 'USD'} "
+                    f"(Free: ${float(row.get('free_margin') or 0.0):,.2f})"
+                )
+            elif venue in snapshots:
+                snap = snapshots[venue]
+                lines.append(
+                    f"• {venue}: ${snap['equity']:,.2f} (Free: ${snap['free_margin']:,.2f})"
+                )
+            else:
+                lines.append(f"• {venue}: Not active on this host")
+        send_telegram_message("\n".join(lines))
+
+    return snapshots
 
 
 def is_execution_window_active(asset_type: str = "FOREX") -> tuple[bool, str]:
@@ -123,16 +327,17 @@ def check_daily_pnl_limits() -> tuple[bool, str, float]:
     return True, "OK", daily_net
 
 
-def reconcile_closed_mt5_deals() -> None:
+def reconcile_closed_mt5_deals() -> bool:
     if not MT5_AVAILABLE or mt5 is None:
-        return
+        return False
+    reconciled_any = False
     try:
         term_info = mt5.terminal_info()
         if not term_info or not term_info.connected:
-            return
+            return False
         deals = mt5.history_deals_get(datetime.now() - timedelta(days=2), datetime.now())
         if not deals:
-            return
+            return False
         for deal in deals:
             if deal.entry != mt5.DEAL_ENTRY_OUT:
                 continue
@@ -140,6 +345,7 @@ def reconcile_closed_mt5_deals() -> None:
             if ticket in seen_deal_tickets:
                 continue
             seen_deal_tickets.add(ticket)
+            reconciled_any = True
 
             net_pnl = float(deal.profit + deal.swap + deal.commission)
             is_win = net_pnl > 0.0
@@ -167,6 +373,7 @@ def reconcile_closed_mt5_deals() -> None:
             )
     except Exception as e:
         log.error(f"Closed deal reconciliation error: {e}")
+    return reconciled_any
 
 
 def build_real_weekly_performance_report(
@@ -506,10 +713,6 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         close_side = "sell" if side == "buy" else "buy"
         expected_px = ask if side == "buy" else bid
 
-        market_info = exchange.markets.get(symbol_ccxt, {})
-        min_amt = float(market_info.get("limits", {}).get("amount", {}).get("min") or CRYPTO_QTY)
-        qty = float(exchange.amount_to_precision(symbol_ccxt, max(CRYPTO_QTY, min_amt)))
-
         sl_raw = sig.get("sl")
         tp_raw = sig.get("tp")
         sl = (
@@ -524,6 +727,27 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         )
         sl_px = float(exchange.price_to_precision(symbol_ccxt, sl))
         tp_px = float(exchange.price_to_precision(symbol_ccxt, tp))
+
+        free_usdt = latest_venue_capital.get(target_exchange, {}).get("free_margin", 0.0)
+        if free_usdt <= 0:
+            try:
+                bal = exchange.fetch_balance()
+                free_usdt = float(
+                    (bal.get("USDT") or {}).get("free")
+                    or (bal.get("free") or {}).get("USDT")
+                    or 0.0
+                )
+            except Exception:
+                free_usdt = 0.0
+
+        qty = compute_suitable_crypto_qty(
+            exchange=exchange,
+            symbol_ccxt=symbol_ccxt,
+            available_usdt=free_usdt,
+            entry_px=expected_px,
+            sl_px=sl_px,
+            sig=sig,
+        )
 
         try:
             exchange.set_margin_mode("isolated", symbol_ccxt)
@@ -660,8 +884,8 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
 
     filling_modes = [mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN]
     account_info = mt5.account_info()
-    balance = account_info.balance if account_info else 100.0
-    dynamic_lot = risk_mgr.calculate_forex_lot_size(balance, entry_est, sl_val)
+    equity = float(account_info.equity if account_info else (account_info.balance if account_info else 100.0))
+    dynamic_lot = compute_suitable_forex_lot(sym_info, equity, entry_est, sl_val, sig)
 
     for _ in range(3):
         current_tick = mt5.symbol_info_tick(broker_symbol)
@@ -693,6 +917,7 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
                         "venue": "MT5",
                         "symbol": broker_symbol,
                         "side": action,
+                        "lot": dynamic_lot,
                         "expected_price": expected_px,
                         "fill_price": fill_px,
                         "slippage": slippage,
@@ -701,7 +926,7 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
                     }
                 )
                 log.info(
-                    f"MT5 FILLED: #{result.order} {broker_symbol} {action} @ {fill_px} "
+                    f"MT5 FILLED: #{result.order} {broker_symbol} {action} lot={dynamic_lot} @ {fill_px} "
                     f"(slippage: {slippage}, spread: {spread_now:.{digits}f})"
                 )
                 return True, str(result.order)
@@ -724,8 +949,8 @@ def run_dual_executor() -> None:
     supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
     mt5_active = initialize_mt5()
     exchanges_dict = initialize_crypto_exchanges()
+    sync_and_report_capital(supabase, mt5_active, exchanges_dict, send_report=True)
     log.info("Advanced Multi-Exchange Institutional Executor Online...")
-    send_telegram_message("🟢 Multi-Exchange Executor Online.")
 
     while True:
         try:
@@ -733,12 +958,15 @@ def run_dual_executor() -> None:
                 time.sleep(10)
                 continue
 
+            closed_any = False
             if mt5_active:
-                reconcile_closed_mt5_deals()
+                closed_any = reconcile_closed_mt5_deals()
                 manage_active_mt5_positions_with_trailing_stop()
             manage_active_crypto_positions_with_trailing_stop(exchanges_dict)
 
-            # Query PENDING signals; when MT5 is inactive on this host, prioritize CRYPTO rows
+            if closed_any or (time.monotonic() - last_balance_sync_ts) >= BALANCE_SYNC_INTERVAL_SEC:
+                sync_and_report_capital(supabase, mt5_active, exchanges_dict, send_report=False)
+
             query = supabase.table("trade_signals").select("*").eq("status", "PENDING")
             if not mt5_active and exchanges_dict:
                 query = query.eq("asset_type", "CRYPTO")
@@ -781,14 +1009,15 @@ def run_dual_executor() -> None:
                 elif mt5_active:
                     success, outcome = execute_forex_order(sig)
                 else:
-                    # Unlock FOREX signal so a Windows MT5 executor can claim it
                     supabase.table("trade_signals").update({"status": "PENDING"}).eq(
                         "id", sig_id
                     ).execute()
                     log.info(f"Released FOREX signal #{sig_id} back to PENDING (MT5 inactive here).")
                     continue
 
-                if not success:
+                if success:
+                    sync_and_report_capital(supabase, mt5_active, exchanges_dict, send_report=False)
+                else:
                     log.warning(f"Signal #{sig_id} not executed: {outcome}")
                     recent_execution_errors.append(outcome)
                     if len(recent_execution_errors) > 5:
@@ -798,8 +1027,6 @@ def run_dual_executor() -> None:
                     ):
                         log.warning(f"[AI ANOMALY] {alert}")
                         send_telegram_message(f"⚠️ {alert}")
-                else:
-                    recent_execution_errors.clear()
 
                 payload: dict[str, Any] = {
                     "status": "EXECUTED" if success else "FAILED",
