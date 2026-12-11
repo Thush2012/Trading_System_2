@@ -181,22 +181,62 @@ def compute_suitable_crypto_qty(
     sig: dict[str, Any],
 ) -> float:
     market_info = exchange.markets.get(symbol_ccxt, {})
-    min_amt = float(market_info.get("limits", {}).get("amount", {}).get("min") or CRYPTO_QTY)
-    max_amt = float(market_info.get("limits", {}).get("amount", {}).get("max") or 1_000_000.0)
+    limits = market_info.get("limits") or {}
+    min_amt = float((limits.get("amount") or {}).get("min") or CRYPTO_QTY)
+    max_amt = float((limits.get("amount") or {}).get("max") or 1_000_000.0)
+    min_cost = float((limits.get("cost") or {}).get("min") or 5.0)
 
-    if entry_px <= 0 or available_usdt <= 0:
+    if entry_px <= 0:
         return float(exchange.amount_to_precision(symbol_ccxt, max(CRYPTO_QTY, min_amt)))
 
-    ai_mult = _compute_ai_size_multiplier(sig)
-    risk_usd = available_usdt * CRYPTO_BASE_RISK_PCT * ai_mult
-    sl_dist = max(abs(entry_px - sl_px), entry_px * 0.005)
-    risk_based_qty = risk_usd / sl_dist
+    if available_usdt > 0:
+        ai_mult = _compute_ai_size_multiplier(sig)
+        risk_usd = available_usdt * CRYPTO_BASE_RISK_PCT * ai_mult
+        sl_dist = max(abs(entry_px - sl_px), entry_px * 0.005)
+        risk_based_qty = risk_usd / sl_dist
 
-    max_notional_usd = available_usdt * CRYPTO_MAX_NOTIONAL_PCT
-    max_qty_by_capital = max_notional_usd / entry_px
+        max_notional_usd = available_usdt * CRYPTO_MAX_NOTIONAL_PCT
+        max_qty_by_capital = max_notional_usd / entry_px
+        target_qty = min(risk_based_qty, max_qty_by_capital, max_amt)
+    else:
+        target_qty = CRYPTO_QTY
 
-    target_qty = max(CRYPTO_QTY, min_amt, min(risk_based_qty, max_qty_by_capital, max_amt))
+    min_notional_qty = (min_cost * 1.05) / entry_px if min_cost > 0 else 0.0
+    target_qty = max(CRYPTO_QTY, min_amt, min_notional_qty, target_qty)
+    target_qty = min(target_qty, max_amt)
     return float(exchange.amount_to_precision(symbol_ccxt, target_qty))
+
+
+def _resolve_crypto_symbol(exchange: Any, ex_name: str, symbol_raw: str) -> str | None:
+    raw = symbol_raw.upper().strip()
+    if "/" in raw:
+        candidates = [raw]
+    elif raw.endswith("USDT"):
+        base = raw[:-4]
+        candidates = (
+            [f"{base}/USDT:USDT", f"{base}/USDT"]
+            if ex_name == "BINANCE"
+            else [f"{base}/USDT", f"{base}/USDT:USDT"]
+        )
+    else:
+        candidates = [f"{raw}/USDT", f"{raw}/USDT:USDT"]
+
+    for cand in candidates:
+        if cand in exchange.markets:
+            return cand
+    return None
+
+
+def _extract_usdt_balance(bal: Any) -> tuple[float, float]:
+    if not isinstance(bal, dict):
+        return 0.0, 0.0
+    usdt_info = bal.get("USDT") if isinstance(bal.get("USDT"), dict) else {}
+    total_dict = bal.get("total") if isinstance(bal.get("total"), dict) else {}
+    free_dict = bal.get("free") if isinstance(bal.get("free"), dict) else {}
+
+    total_val = float(usdt_info.get("total") or total_dict.get("USDT") or 0.0)
+    free_val = float(usdt_info.get("free") or free_dict.get("USDT") or total_val)
+    return total_val, free_val
 
 
 def sync_and_report_capital(
@@ -233,20 +273,7 @@ def sync_and_report_capital(
     for ex_name, exchange in exchanges_dict.items():
         try:
             bal = exchange.fetch_balance()
-            usdt_info = bal.get("USDT") if isinstance(bal, dict) else {}
-            total_dict = bal.get("total") if isinstance(bal, dict) else {}
-            free_dict = bal.get("free") if isinstance(bal, dict) else {}
-
-            total_val = float(
-                (usdt_info or {}).get("total")
-                or (total_dict or {}).get("USDT")
-                or 0.0
-            )
-            free_val = float(
-                (usdt_info or {}).get("free")
-                or (free_dict or {}).get("USDT")
-                or total_val
-            )
+            total_val, free_val = _extract_usdt_balance(bal)
             snapshots[ex_name] = {
                 "balance": round(total_val, 2),
                 "equity": round(total_val, 2),
@@ -492,10 +519,14 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
                 {
                     "apiKey": BINANCE_API_KEY,
                     "secret": BINANCE_SECRET,
-                    "options": {"defaultType": "future"},
+                    "enableRateLimit": True,
+                    "options": {"defaultType": "future", "adjustForTimeDifference": True},
                 }
             )
-            ex.enable_demo_trading(True)
+            if hasattr(ex, "enable_demo_trading"):
+                ex.enable_demo_trading(True)
+            else:
+                ex.set_sandbox_mode(True)
             ex.load_markets()
             exchanges["BINANCE"] = ex
             log.info("Connected to Binance Futures Demo successfully.")
@@ -508,7 +539,8 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
                     "apiKey": BITGET_API_KEY,
                     "secret": BITGET_SECRET,
                     "password": BITGET_PASSWORD,
-                    "options": {"defaultType": "swap"},
+                    "enableRateLimit": True,
+                    "options": {"defaultType": "swap", "defaultSubType": "linear"},
                 }
             )
             ex.set_sandbox_mode(True)
@@ -610,26 +642,72 @@ def manage_active_mt5_positions_with_trailing_stop() -> None:
         log.error(f"Error in MT5 trailing stop manager: {e}")
 
 
+def _fetch_open_crypto_positions(ex_name: str, exchange: Any) -> list[dict[str, Any]]:
+    try:
+        if ex_name == "BITGET":
+            raw_positions = exchange.fetch_positions(
+                params={"productType": "USDT-FUTURES", "marginCoin": "USDT"}
+            )
+        elif ex_name == "BINANCE" and hasattr(exchange, "fapiPrivateV2GetPositionRisk"):
+            raw_risk = exchange.fapiPrivateV2GetPositionRisk()
+            raw_positions = []
+            for p in raw_risk or []:
+                amt = float(p.get("positionAmt") or 0.0)
+                if abs(amt) <= 0:
+                    continue
+                raw_positions.append(
+                    {
+                        "symbol": exchange.safe_symbol(p.get("symbol"), market_type="swap"),
+                        "contracts": abs(amt),
+                        "side": "long" if amt > 0 else "short",
+                        "entryPrice": float(p.get("entryPrice") or 0.0),
+                        "markPrice": float(p.get("markPrice") or p.get("entryPrice") or 0.0),
+                    }
+                )
+        else:
+            raw_positions = exchange.fetch_positions()
+
+        return [
+            p for p in (raw_positions or []) if abs(float(p.get("contracts") or 0.0)) > 0
+        ]
+    except Exception as e:
+        log.warning(f"[{ex_name}] Trailing position fetch skipped ({type(e).__name__}): {e}")
+        return []
+
+
 def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, Any]) -> None:
     for ex_name, exchange in exchanges_dict.items():
         try:
-            positions = exchange.fetch_positions()
+            positions = _fetch_open_crypto_positions(ex_name, exchange)
             for pos in positions:
-                if float(pos.get("contracts", 0)) == 0:
+                symbol = str(pos["symbol"])
+                contracts = float(pos.get("contracts") or 0.0)
+                entry_price = float(pos.get("entryPrice") or 0.0)
+                if contracts <= 0 or entry_price <= 0:
                     continue
-                symbol = pos["symbol"]
-                entry_price = float(pos["entryPrice"])
-                side = str(pos["side"]).lower()
-                is_buy = side == "long"
-                mark_price = float(pos.get("markPrice", entry_price))
 
-                open_orders = exchange.fetch_open_orders(symbol)
-                stop_orders = [o for o in open_orders if o["type"] in ["stop_market", "stop"]]
+                side = str(pos.get("side") or "").lower()
+                is_buy = side == "long"
+                mark_price = float(pos.get("markPrice") or entry_price)
+
+                order_params = (
+                    {"productType": "USDT-FUTURES", "marginCoin": "USDT"}
+                    if ex_name == "BITGET"
+                    else {}
+                )
+                try:
+                    open_orders = exchange.fetch_open_orders(symbol, params=order_params)
+                except TypeError:
+                    open_orders = exchange.fetch_open_orders(symbol)
+
+                stop_orders = [
+                    o for o in (open_orders or []) if str(o.get("type") or "").lower() in ["stop_market", "stop"]
+                ]
                 if not stop_orders:
                     continue
 
                 current_sl = float(
-                    stop_orders[0].get("triggerPrice", stop_orders[0].get("stopPrice", 0))
+                    stop_orders[0].get("triggerPrice") or stop_orders[0].get("stopPrice") or 0.0
                 )
                 track_key = f"{ex_name}_{symbol}"
                 if track_key not in initial_sl_tracker and current_sl > 0:
@@ -651,13 +729,25 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                 if new_sl is not None:
                     close_side = "sell" if is_buy else "buy"
                     for so in stop_orders:
-                        exchange.cancel_order(so["id"], symbol)
+                        try:
+                            exchange.cancel_order(so["id"], symbol, params=order_params)
+                        except TypeError:
+                            exchange.cancel_order(so["id"], symbol)
+                    sl_params = {
+                        "stopPrice": new_sl,
+                        "triggerPrice": new_sl,
+                        "reduceOnly": True,
+                    }
+                    if ex_name == "BINANCE":
+                        sl_params["workingType"] = "MARK_PRICE"
+                    elif ex_name == "BITGET":
+                        sl_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
                     exchange.create_order(
                         symbol,
                         "stop_market",
                         close_side,
-                        pos["contracts"],
-                        params={"stopPrice": new_sl, "triggerPrice": new_sl, "reduceOnly": True},
+                        contracts,
+                        params=sl_params,
                     )
                     log.info(f"[{ex_name} Two-Stage Trail] {symbol} SL moved to: {new_sl}")
         except Exception as e:
@@ -676,53 +766,55 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
 
     try:
         symbol_raw = str(sig["symbol"]).upper()
-        if "/" in symbol_raw:
-            symbol_ccxt = symbol_raw
-        elif symbol_raw.endswith("USDT"):
-            base = symbol_raw[:-4]
-            symbol_ccxt = f"{base}/USDT:USDT" if target_exchange == "BINANCE" else f"{base}/USDT"
-        else:
-            symbol_ccxt = f"{symbol_raw}/USDT"
-
-        if symbol_ccxt not in exchange.markets:
-            alt_symbol = (
-                f"{symbol_raw[:-4]}/USDT" if symbol_raw.endswith("USDT") else f"{symbol_raw}/USDT"
-            )
-            if alt_symbol in exchange.markets:
-                symbol_ccxt = alt_symbol
-            else:
-                return False, f"SYMBOL_NOT_FOUND_CCXT_{symbol_ccxt}"
+        symbol_ccxt = _resolve_crypto_symbol(exchange, target_exchange, symbol_raw)
+        if not symbol_ccxt:
+            return False, f"SYMBOL_NOT_FOUND_CCXT_{symbol_raw}"
 
         on_cd, cd_msg = risk_mgr.is_symbol_on_cooldown(symbol_raw)
         if on_cd:
             return False, f"COOLDOWN_ACTIVE: {cd_msg}"
 
-        open_pos = [
-            p for p in exchange.fetch_positions([symbol_ccxt]) if float(p.get("contracts", 0)) > 0
-        ]
+        try:
+            pos_params = (
+                {"productType": "USDT-FUTURES", "marginCoin": "USDT"}
+                if target_exchange == "BITGET"
+                else {}
+            )
+            open_pos = [
+                p
+                for p in exchange.fetch_positions([symbol_ccxt], params=pos_params)
+                if abs(float(p.get("contracts") or 0.0)) > 0
+            ]
+        except Exception:
+            open_pos = [
+                p
+                for p in exchange.fetch_positions([symbol_ccxt])
+                if abs(float(p.get("contracts") or 0.0)) > 0
+            ]
         if open_pos:
             return False, f"DUPLICATE_CRYPTO_POSITION_{symbol_ccxt}"
 
         ticker = exchange.fetch_ticker(symbol_ccxt)
         bid = float(ticker.get("bid") or 0.0)
         ask = float(ticker.get("ask") or 0.0)
+        last_px = float(ticker.get("last") or 0.0)
         spread = abs(ask - bid) if (ask > 0 and bid > 0) else 0.0
 
         action = str(sig["action"]).upper()
         side = "buy" if "BUY" in action else "sell"
         close_side = "sell" if side == "buy" else "buy"
-        expected_px = ask if side == "buy" else bid
+        expected_px = ask if (side == "buy" and ask > 0) else (bid if bid > 0 else last_px)
 
         sl_raw = sig.get("sl")
         tp_raw = sig.get("tp")
         sl = (
             float(sl_raw)
-            if sl_raw is not None
+            if sl_raw is not None and float(sl_raw) > 0
             else (expected_px * (0.985 if side == "buy" else 1.015))
         )
         tp = (
             float(tp_raw)
-            if tp_raw is not None
+            if tp_raw is not None and float(tp_raw) > 0
             else (expected_px * (1.025 if side == "buy" else 0.975))
         )
         sl_px = float(exchange.price_to_precision(symbol_ccxt, sl))
@@ -732,11 +824,7 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         if free_usdt <= 0:
             try:
                 bal = exchange.fetch_balance()
-                free_usdt = float(
-                    (bal.get("USDT") or {}).get("free")
-                    or (bal.get("free") or {}).get("USDT")
-                    or 0.0
-                )
+                _, free_usdt = _extract_usdt_balance(bal)
             except Exception:
                 free_usdt = 0.0
 
@@ -758,7 +846,17 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         except Exception:
             pass
 
-        order = exchange.create_order(symbol=symbol_ccxt, type="market", side=side, amount=qty)
+        entry_params: dict[str, Any] = {}
+        if target_exchange == "BITGET":
+            entry_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
+
+        order = exchange.create_order(
+            symbol=symbol_ccxt,
+            type="market",
+            side=side,
+            amount=qty,
+            params=entry_params,
+        )
         order_id = str(order["id"])
         fill_px = float(order.get("average") or order.get("price") or expected_px or 0.0)
         slippage = round(abs(fill_px - expected_px), 6) if (fill_px > 0 and expected_px > 0) else 0.0
@@ -781,28 +879,37 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
             f"(slippage: {slippage}, spread: {spread:.6f})"
         )
 
-        stop_params = {
+        stop_params: dict[str, Any] = {
             "stopPrice": sl_px,
             "triggerPrice": sl_px,
             "reduceOnly": True,
-            "workingType": "MARK_PRICE",
         }
-        tp_params = {
+        tp_params: dict[str, Any] = {
             "stopPrice": tp_px,
             "triggerPrice": tp_px,
             "reduceOnly": True,
-            "workingType": "MARK_PRICE",
         }
-        exchange.create_order(
-            symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params
-        )
-        exchange.create_order(
-            symbol=symbol_ccxt,
-            type="take_profit_market",
-            side=close_side,
-            amount=qty,
-            params=tp_params,
-        )
+        if target_exchange == "BINANCE":
+            stop_params["workingType"] = "MARK_PRICE"
+            tp_params["workingType"] = "MARK_PRICE"
+        elif target_exchange == "BITGET":
+            stop_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
+            tp_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
+
+        try:
+            exchange.create_order(
+                symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params
+            )
+            exchange.create_order(
+                symbol=symbol_ccxt,
+                type="take_profit_market",
+                side=close_side,
+                amount=qty,
+                params=tp_params,
+            )
+        except Exception as sltp_err:
+            log.warning(f"[{target_exchange}] Protective SL/TP order warning for {symbol_ccxt}: {sltp_err}")
+
         return True, order_id
     except Exception as e:
         log.error(f"[{target_exchange}] Crypto order error for {sig.get('symbol')}: {e}")
@@ -884,7 +991,11 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
 
     filling_modes = [mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN]
     account_info = mt5.account_info()
-    equity = float(account_info.equity if account_info else (account_info.balance if account_info else 100.0))
+    equity = float(
+        account_info.equity
+        if account_info
+        else (account_info.balance if account_info else 100.0)
+    )
     dynamic_lot = compute_suitable_forex_lot(sym_info, equity, entry_est, sl_val, sig)
 
     for _ in range(3):

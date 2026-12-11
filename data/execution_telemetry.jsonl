@@ -2,3 +2,5 @@
 {"timestamp_utc": "2026-12-02T08:07:30.386612+00:00", "venue": "MT5", "symbol": "USDJPY", "side": "BUY", "expected_price": 160.899, "fill_price": 160.899, "slippage": 0.0, "spread": 0.004, "ticket": 59622047560}
 {"timestamp_utc": "2026-12-02T08:07:56.674312+00:00", "venue": "MT5", "symbol": "GBPJPY", "side": "BUY", "expected_price": 209.452, "fill_price": 209.452, "slippage": 0.0, "spread": 0.008, "ticket": 59622052656}
 {"timestamp_utc": "2026-12-02T08:22:21.538643+00:00", "venue": "MT5", "symbol": "EURGBP", "side": "SELL", "expected_price": 0.8338, "fill_price": 0.8338, "slippage": 0.0, "spread": 4e-05, "ticket": 59622250661}
+{"timestamp_utc": "2026-12-11T02:35:17.541306+00:00", "venue": "MT5", "symbol": "AUDUSD", "side": "SELL", "lot": 0.5, "expected_price": 0.64842, "fill_price": 0.64842, "slippage": 0.0, "spread": 4e-05, "ticket": 59776901642}
+{"timestamp_utc": "2026-12-11T02:43:22.330506+00:00", "venue": "BINANCE", "symbol": "BTC/USDT:USDT", "side": "sell", "qty": 0.01, "expected_price": 0.0, "fill_price": 0.0, "slippage": 0.0, "spread": 0.0, "order_id": "28724118972"}
