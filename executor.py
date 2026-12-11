@@ -657,7 +657,7 @@ def _fetch_open_crypto_positions(ex_name: str, exchange: Any) -> list[dict[str, 
                     continue
                 raw_positions.append(
                     {
-                        "symbol": exchange.safe_symbol(p.get("symbol"), market_type="swap"),
+                        "symbol": exchange.safe_symbol(p.get("symbol"), marketType="swap"),
                         "contracts": abs(amt),
                         "side": "long" if amt > 0 else "short",
                         "entryPrice": float(p.get("entryPrice") or 0.0),
@@ -701,7 +701,9 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                     open_orders = exchange.fetch_open_orders(symbol)
 
                 stop_orders = [
-                    o for o in (open_orders or []) if str(o.get("type") or "").lower() in ["stop_market", "stop"]
+                    o
+                    for o in (open_orders or [])
+                    if str(o.get("type") or "").lower() in ["stop_market", "stop"]
                 ]
                 if not stop_orders:
                     continue
@@ -908,7 +910,9 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
                 params=tp_params,
             )
         except Exception as sltp_err:
-            log.warning(f"[{target_exchange}] Protective SL/TP order warning for {symbol_ccxt}: {sltp_err}")
+            log.warning(
+                f"[{target_exchange}] Protective SL/TP order warning for {symbol_ccxt}: {sltp_err}"
+            )
 
         return True, order_id
     except Exception as e:
