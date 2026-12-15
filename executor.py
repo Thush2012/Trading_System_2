@@ -65,6 +65,19 @@ BALANCE_SYNC_INTERVAL_SEC = int(os.getenv("BALANCE_SYNC_INTERVAL_SEC", "60"))
 LOCAL_TZ = pytz.timezone("Asia/Colombo")
 TELEMETRY_PATH = Path("data/execution_telemetry.jsonl")
 
+TRANSIENT_NET_TOKENS = (
+    "11001",
+    "getaddrinfo failed",
+    "10054",
+    "forcibly closed",
+    "handshake operation timed out",
+    "server disconnected",
+    "timed out",
+    "requesttimeout",
+    "networkerror",
+    "-1021",
+)
+
 risk_mgr = RiskManager()
 ai_scorer = AISetupScorer()
 highest_prices_tracker: dict[str, float] = {}
@@ -74,6 +87,11 @@ seen_deal_tickets: set[int] = set()
 expired_signal_counter = 0
 last_balance_sync_ts = 0.0
 latest_venue_capital: dict[str, dict[str, float]] = {}
+
+
+def _is_transient_net_err(err: BaseException) -> bool:
+    msg = f"{type(err).__name__}: {err}".lower()
+    return any(tok in msg for tok in TRANSIENT_NET_TOKENS)
 
 
 def send_telegram_message(text: str) -> None:
@@ -520,13 +538,23 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
                     "apiKey": BINANCE_API_KEY,
                     "secret": BINANCE_SECRET,
                     "enableRateLimit": True,
-                    "options": {"defaultType": "future", "adjustForTimeDifference": True},
+                    "timeout": 20000,
+                    "options": {
+                        "defaultType": "future",
+                        "adjustForTimeDifference": True,
+                        "recvWindow": 15000,
+                    },
                 }
             )
             if hasattr(ex, "enable_demo_trading"):
                 ex.enable_demo_trading(True)
             else:
                 ex.set_sandbox_mode(True)
+            if hasattr(ex, "load_time_difference"):
+                try:
+                    ex.load_time_difference()
+                except Exception:
+                    pass
             ex.load_markets()
             exchanges["BINANCE"] = ex
             log.info("Connected to Binance Futures Demo successfully.")
@@ -540,6 +568,7 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
                     "secret": BITGET_SECRET,
                     "password": BITGET_PASSWORD,
                     "enableRateLimit": True,
+                    "timeout": 20000,
                     "options": {"defaultType": "swap", "defaultSubType": "linear"},
                 }
             )
@@ -1162,8 +1191,12 @@ def run_dual_executor() -> None:
                 mt5.shutdown()
             break
         except Exception as err:
-            log.error(f"Executor loop exception: {err}")
-            time.sleep(5)
+            if _is_transient_net_err(err):
+                log.warning(f"Transient network/API blip in executor loop: {err}")
+                time.sleep(8)
+            else:
+                log.error(f"Executor loop exception: {err}")
+                time.sleep(5)
 
 
 if __name__ == "__main__":
