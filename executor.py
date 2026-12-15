@@ -704,6 +704,97 @@ def _fetch_open_crypto_positions(ex_name: str, exchange: Any) -> list[dict[str, 
         return []
 
 
+def _place_crypto_protective_sl_tp(
+    exchange: Any,
+    target_exchange: str,
+    symbol_ccxt: str,
+    close_side: str,
+    qty: float,
+    sl_px: float,
+    tp_px: float,
+) -> list[str]:
+    """Place protective SL and TP orders with exchange-native conditional parameters."""
+    warnings: list[str] = []
+
+    if target_exchange == "BINANCE":
+        try:
+            exchange.cancel_all_orders(symbol_ccxt, params={"stop": True})
+        except Exception:
+            pass
+
+        sl_placed = False
+        last_sl_err: Exception | None = None
+        for sl_params in (
+            {"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
+            {"stopPrice": sl_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+        ):
+            try:
+                exchange.create_order(
+                    symbol=symbol_ccxt,
+                    type="STOP_MARKET",
+                    side=close_side,
+                    amount=qty,
+                    params=sl_params,
+                )
+                sl_placed = True
+                break
+            except Exception as e:
+                last_sl_err = e
+        if not sl_placed:
+            warnings.append(f"SL_FAILED: {last_sl_err}")
+
+        tp_placed = False
+        last_tp_err: Exception | None = None
+        for tp_params in (
+            {"stopPrice": tp_px, "closePosition": True, "workingType": "MARK_PRICE"},
+            {"stopPrice": tp_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+        ):
+            try:
+                exchange.create_order(
+                    symbol=symbol_ccxt,
+                    type="TAKE_PROFIT_MARKET",
+                    side=close_side,
+                    amount=qty,
+                    params=tp_params,
+                )
+                tp_placed = True
+                break
+            except Exception as e:
+                last_tp_err = e
+        if not tp_placed:
+            warnings.append(f"TP_FAILED: {last_tp_err}")
+
+    elif target_exchange == "BITGET":
+        base_params = {
+            "marginCoin": "USDT",
+            "productType": "USDT-FUTURES",
+            "reduceOnly": True,
+        }
+        try:
+            exchange.create_order(
+                symbol=symbol_ccxt,
+                type="stop_market",
+                side=close_side,
+                amount=qty,
+                params={**base_params, "stopPrice": sl_px, "triggerPrice": sl_px},
+            )
+        except Exception as e:
+            warnings.append(f"SL_FAILED: {e}")
+
+        try:
+            exchange.create_order(
+                symbol=symbol_ccxt,
+                type="take_profit_market",
+                side=close_side,
+                amount=qty,
+                params={**base_params, "stopPrice": tp_px, "triggerPrice": tp_px},
+            )
+        except Exception as e:
+            warnings.append(f"TP_FAILED: {e}")
+
+    return warnings
+
+
 def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, Any]) -> None:
     for ex_name, exchange in exchanges_dict.items():
         try:
@@ -722,7 +813,7 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                 order_params = (
                     {"productType": "USDT-FUTURES", "marginCoin": "USDT"}
                     if ex_name == "BITGET"
-                    else {}
+                    else {"stop": True}
                 )
                 try:
                     open_orders = exchange.fetch_open_orders(symbol, params=order_params)
@@ -764,18 +855,23 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                             exchange.cancel_order(so["id"], symbol, params=order_params)
                         except TypeError:
                             exchange.cancel_order(so["id"], symbol)
-                    sl_params = {
-                        "stopPrice": new_sl,
-                        "triggerPrice": new_sl,
-                        "reduceOnly": True,
-                    }
                     if ex_name == "BINANCE":
-                        sl_params["workingType"] = "MARK_PRICE"
-                    elif ex_name == "BITGET":
-                        sl_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
+                        sl_params = {
+                            "stopPrice": new_sl,
+                            "closePosition": True,
+                            "workingType": "MARK_PRICE",
+                        }
+                    else:
+                        sl_params = {
+                            "stopPrice": new_sl,
+                            "triggerPrice": new_sl,
+                            "reduceOnly": True,
+                            "marginCoin": "USDT",
+                            "productType": "USDT-FUTURES",
+                        }
                     exchange.create_order(
                         symbol,
-                        "stop_market",
+                        "STOP_MARKET" if ex_name == "BINANCE" else "stop_market",
                         close_side,
                         contracts,
                         params=sl_params,
@@ -910,38 +1006,23 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
             f"(slippage: {slippage}, spread: {spread:.6f})"
         )
 
-        stop_params: dict[str, Any] = {
-            "stopPrice": sl_px,
-            "triggerPrice": sl_px,
-            "reduceOnly": True,
-        }
-        tp_params: dict[str, Any] = {
-            "stopPrice": tp_px,
-            "triggerPrice": tp_px,
-            "reduceOnly": True,
-        }
-        if target_exchange == "BINANCE":
-            stop_params["workingType"] = "MARK_PRICE"
-            tp_params["workingType"] = "MARK_PRICE"
-        elif target_exchange == "BITGET":
-            stop_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
-            tp_params.update({"marginCoin": "USDT", "productType": "USDT-FUTURES"})
-
-        try:
-            exchange.create_order(
-                symbol=symbol_ccxt, type="stop_market", side=close_side, amount=qty, params=stop_params
+        sltp_warnings = _place_crypto_protective_sl_tp(
+            exchange=exchange,
+            target_exchange=target_exchange,
+            symbol_ccxt=symbol_ccxt,
+            close_side=close_side,
+            qty=qty,
+            sl_px=sl_px,
+            tp_px=tp_px,
+        )
+        if sltp_warnings:
+            warn_msg = "; ".join(sltp_warnings)
+            log.error(f"[{target_exchange}] Protective SL/TP issue for {symbol_ccxt}: {warn_msg}")
+            send_telegram_message(
+                f"⚠️ [{target_exchange}] {symbol_ccxt} opened WITHOUT full SL/TP: {warn_msg}"
             )
-            exchange.create_order(
-                symbol=symbol_ccxt,
-                type="take_profit_market",
-                side=close_side,
-                amount=qty,
-                params=tp_params,
-            )
-        except Exception as sltp_err:
-            log.warning(
-                f"[{target_exchange}] Protective SL/TP order warning for {symbol_ccxt}: {sltp_err}"
-            )
+        else:
+            log.info(f"[{target_exchange}] Protective SL={sl_px} & TP={tp_px} attached for {symbol_ccxt}")
 
         return True, order_id
     except Exception as e:
