@@ -1,8 +1,8 @@
 import logging
 import os
 import time
-from datetime import UTC, datetime
-from datetime import time as dt_time
+from datetime import datetime, timezone
+from datetime import time as dt_time, timezone
 import MetaTrader5 as mt5
 import pytz
 from dotenv import load_dotenv
@@ -303,7 +303,7 @@ def run_executor():
                     # STALE SIGNAL CHECK: Auto-expire signals older than 10 minutes
                     try:
                         created_at = datetime.fromisoformat(sig["created_at"].replace("Z", "+00:00"))
-                        if (datetime.now(UTC) - created_at).total_seconds() > 600:
+                        if (datetime.now(timezone.utc) - created_at).total_seconds() > 600:
                             supabase.table("trade_signals").update({"status": "EXPIRED", "error_message": "STALE_SIGNAL (>600s)"}).eq("id", sig_id).execute()
                             log.warning(f"Expired stale signal {sig_id} from queue.")
                             continue

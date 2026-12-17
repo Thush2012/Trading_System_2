@@ -2,7 +2,7 @@ import json
 import math
 import os
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib import request as urllib_request
@@ -169,9 +169,9 @@ class AINewsSentimentGuard:
         if cached and (now - cached[0]) < self.cache_ttl_sec:
             return cached[1], cached[2]
 
-        utc_hour = datetime.now(UTC).hour
+        utc_hour = datetime.now(timezone.utc).hour
         if utc_hour in [12, 13] and any(ccy in sym for ccy in ["USD", "EUR", "GBP", "XAU"]):
-            res = (False, "Macro Guard: Peak US data release window active (12:00-13:59 UTC)")
+            res = (False, "Macro Guard: Peak US data release window active (12:00-13:59 timezone.utc)")
             self._cache[sym] = (now, res[0], res[1])
             return res
 
@@ -194,7 +194,7 @@ class AINewsSentimentGuard:
         )
         prompt = (
             f"Assess immediate scheduled high-impact macroeconomic risk for trading {symbol} right now "
-            f"(UTC {datetime.now(UTC).strftime('%Y-%m-%d %H:%M')}). "
+            f"(timezone.utc {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')}). "
             'Respond strictly in JSON: {"safe_to_trade": true/false, "reason": "short summary"}.'
         )
         body = json.dumps(

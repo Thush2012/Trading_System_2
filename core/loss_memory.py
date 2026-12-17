@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 from supabase import Client, create_client
 
@@ -81,7 +81,7 @@ class LossMemoryEngine:
                 "total_wins": rule["wins"],
                 "total_losses": rule["losses"],
                 "banned_utc_hours": rule["hour_losses"],
-                "updated_at": datetime.now(UTC).isoformat()
+                "updated_at": datetime.now(timezone.utc).isoformat()
             }
             self.supabase.table("bot_learning_memory").upsert(payload).execute()
         except Exception as e:
@@ -100,7 +100,7 @@ class LossMemoryEngine:
         return self.state["learned_rules"][symbol]
 
     def register_stop_loss(self, symbol: str, direction: str, loss_usd: float, adx_at_entry: float):
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
         current_hour = str(now.hour)
         pattern_id = f"{symbol}_{direction.upper()}"
@@ -125,7 +125,7 @@ class LossMemoryEngine:
         # Tighten the EMA pullback requirement so it stops chasing extended candles (floor at 0.35 ATR)
         rule["pullback_atr"] = round(max(0.35, rule["pullback_atr"] - 0.03), 2)
 
-        # Track which UTC hour the loss occurred in
+        # Track which timezone.utc hour the loss occurred in
         hour_map = rule.get("hour_losses", {})
         if not isinstance(hour_map, dict):
             hour_map = {}
@@ -137,7 +137,7 @@ class LossMemoryEngine:
 
         log.warning(
             f"Brain Evolved on {symbol} Loss | New Min ADX: {rule['min_adx']} | "
-            f"New Pullback Limit: {rule['pullback_atr']}x ATR | Hour {current_hour} UTC Losses: {hour_map[current_hour]}"
+            f"New Pullback Limit: {rule['pullback_atr']}x ATR | Hour {current_hour} timezone.utc Losses: {hour_map[current_hour]}"
         )
 
     def register_take_profit(self, symbol: str, profit_usd: float):
@@ -162,7 +162,7 @@ class LossMemoryEngine:
         self._push_rule_to_cloud(symbol, rule)
 
     def check_permission(self, symbol: str, direction: str, current_adx: float) -> tuple[bool, str, dict]:
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
         current_hour = str(now.hour)
         pattern_id = f"{symbol}_{direction.upper()}"
@@ -184,7 +184,7 @@ class LossMemoryEngine:
         rule = self.get_pair_rules(symbol)
         hour_losses = rule.get("hour_losses", {})
         if isinstance(hour_losses, dict) and hour_losses.get(current_hour, 0) >= 2:
-            return False, f"Learned Hour Blacklist: {symbol} has lost {hour_losses[current_hour]}x at Hour {current_hour}:00 UTC", {}
+            return False, f"Learned Hour Blacklist: {symbol} has lost {hour_losses[current_hour]}x at Hour {current_hour}:00 timezone.utc", {}
 
         if current_adx < rule["min_adx"]:
             return False, f"Below Learned ADX ({current_adx:.1f} < {rule['min_adx']})", {}

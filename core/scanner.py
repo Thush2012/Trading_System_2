@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -138,7 +138,7 @@ class LightweightScanner:
                         "trend_1h": trend_4h,
                         "trend_4h": trend_daily,
                         "asset_type": info["asset_type"],
-                        "timestamp": datetime.now(UTC).isoformat()
+                        "timestamp": datetime.now(timezone.utc).isoformat()
                     })
             except Exception as e:
                 log.error(f"Error scanning {symbol}: {e}")

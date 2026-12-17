@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import feedparser
 
@@ -32,7 +32,7 @@ class EconomicCalendarShield:
             if not feed.entries:
                 return True, "Calendar feed unavailable (defaulting to safe)"
 
-            now_utc = datetime.now(UTC)
+            now_utc = datetime.now(timezone.utc)
             buffer_delta = timedelta(minutes=self.buffer_minutes)
 
             for entry in feed.entries:

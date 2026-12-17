@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
@@ -304,7 +304,7 @@ class InstitutionalFilterEngine:
         if not ai_ok:
             return False, ai_reason, {"ai_win_probability": ai_score}
 
-        current_month = datetime.now(UTC).month
+        current_month = datetime.now(timezone.utc).month
         season_multiplier = self.seasonal_bias.get(symbol.upper(), {}).get(current_month, 1.0)
         meta: dict[str, Any] = {
             "volatility_regime": regime,

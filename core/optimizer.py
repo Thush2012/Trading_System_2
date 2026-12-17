@@ -1,5 +1,5 @@
 import os
-from datetime import UTC  # <--- Make sure timezone is imported here
+from datetime import timezone  # <--- Make sure timezone is imported here, timezone
 
 import pandas as pd
 from supabase import create_client
@@ -39,7 +39,7 @@ class StrategyOptimizer:
             self.supabase.table("bot_brain").upsert({
                 "pair": symbol,
                 "optimized_rsi": best_rsi_threshold,
-                "updated_at": pd.Timestamp.now(UTC).isoformat()
+                "updated_at": pd.Timestamp.now(timezone.utc).isoformat()
             }).execute()
             
             log.info(f"Optimization complete for {symbol}. Best RSI Threshold: {best_rsi_threshold}")

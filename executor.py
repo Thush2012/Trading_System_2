@@ -59,11 +59,14 @@ DAILY_PROFIT_TARGET_USD = float(os.getenv("DAILY_PROFIT_TARGET_USD", "10.00"))
 DAILY_MAX_LOSS_CAP_USD = float(os.getenv("DAILY_MAX_LOSS_CAP_USD", "-10.00"))
 WEEKLY_PROFIT_TARGET_USD = float(os.getenv("WEEKLY_PROFIT_TARGET_USD", "25.00"))
 MAX_SPREAD_TO_SL_RATIO = float(os.getenv("MAX_SPREAD_TO_SL_RATIO", "0.60"))
-SIGNAL_MAX_AGE_SEC = int(os.getenv("SIGNAL_MAX_AGE_SEC", "1800"))
+SIGNAL_MAX_AGE_SEC = int(os.getenv("SIGNAL_MAX_AGE_SEC", "450"))
 BALANCE_SYNC_INTERVAL_SEC = int(os.getenv("BALANCE_SYNC_INTERVAL_SEC", "60"))
+ALPHA_MIN_SCORE = int(os.getenv("ALPHA_MIN_SCORE", "3"))
+ALPHA_MIN_PROB = float(os.getenv("ALPHA_MIN_PROB", "0.55"))
 
 LOCAL_TZ = pytz.timezone("Asia/Colombo")
 TELEMETRY_PATH = Path("data/execution_telemetry.jsonl")
+AI_STATE_PATH = Path("data/ai_learning_state.json")
 
 TRANSIENT_NET_TOKENS = (
     "11001",
@@ -73,6 +76,7 @@ TRANSIENT_NET_TOKENS = (
     "handshake operation timed out",
     "server disconnected",
     "timed out",
+    "read operation timed out",
     "requesttimeout",
     "networkerror",
     "-1021",
@@ -83,7 +87,11 @@ ai_scorer = AISetupScorer()
 highest_prices_tracker: dict[str, float] = {}
 initial_sl_tracker: dict[str, float] = {}
 recent_execution_errors: list[str] = []
+recent_trade_outcomes: list[bool] = []
 seen_deal_tickets: set[int] = set()
+seen_crypto_trade_ids: set[str] = set()
+crypto_realized_pnl_today: float = 0.0
+crypto_pnl_day_utc: str = ""
 expired_signal_counter = 0
 last_balance_sync_ts = 0.0
 latest_venue_capital: dict[str, dict[str, float]] = {}
@@ -92,6 +100,115 @@ latest_venue_capital: dict[str, dict[str, float]] = {}
 def _is_transient_net_err(err: BaseException) -> bool:
     msg = f"{type(err).__name__}: {err}".lower()
     return any(tok in msg for tok in TRANSIENT_NET_TOKENS)
+
+
+def _short_err(err: BaseException) -> str:
+    return "Transient network blip" if _is_transient_net_err(err) else f"{type(err).__name__}: {err}"
+
+
+def _score_setup_prob(features: dict[str, Any]) -> float:
+    scorer: Any = ai_scorer
+    for method_name in ("score_setup", "predict_win_prob", "score", "predict"):
+        fn = getattr(scorer, method_name, None)
+        if callable(fn):
+            try:
+                return float(fn(features))
+            except Exception:
+                return 0.55
+    return 0.55
+
+
+def _load_ai_learning_state() -> dict[str, Any]:
+    try:
+        if AI_STATE_PATH.exists():
+            data = json.loads(AI_STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception as e:
+        log.warning(f"AI state load skipped: {_short_err(e)}")
+    return {"loss_signatures": {}, "setup_features": {}}
+
+
+def _save_ai_learning_state(state: dict[str, Any]) -> None:
+    try:
+        AI_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AI_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception as e:
+        log.warning(f"AI state save skipped: {_short_err(e)}")
+
+
+ai_learning_state: dict[str, Any] = _load_ai_learning_state()
+
+
+def _make_setup_key(symbol: str, side: str, utc_hour: int | None = None) -> str:
+    hr = utc_hour if utc_hour is not None else datetime.now(timezone.utc).hour
+    clean_sym = symbol.replace("/USDT:USDT", "").replace("/USDT", "").upper()
+    clean_side = "BUY" if "BUY" in side.upper() or "LONG" in side.upper() else "SELL"
+    return f"{clean_sym}:{clean_side}:H{hr:02d}"
+
+
+def _record_outcome(is_win: bool) -> None:
+    recent_trade_outcomes.append(bool(is_win))
+    if len(recent_trade_outcomes) > 20:
+        recent_trade_outcomes.pop(0)
+
+
+def _learn_from_closed_trade(
+    symbol: str,
+    side: str,
+    pnl: float,
+    features: dict[str, Any] | None = None,
+) -> None:
+    """Update AI scorer, loss memory, and persistent state on every closed trade."""
+    is_win = float(pnl) > 0.0
+    _record_outcome(is_win)
+
+    feat = {
+        "adx": float((features or {}).get("adx") or 26.0),
+        "impulse_ratio": float((features or {}).get("impulse_ratio") or 1.2),
+        "volume_ratio": float((features or {}).get("volume_ratio") or 1.1),
+        "ema_extension_atr": float(
+            (features or {}).get("ema_extension_atr") or (0.6 if is_win else 1.4)
+        ),
+        "spread_atr_ratio": float((features or {}).get("spread_atr_ratio") or 0.05),
+        "trend_aligned": bool((features or {}).get("trend_aligned", True)),
+    }
+    try:
+        ai_scorer.update_from_outcome(feat, is_win=is_win)
+    except Exception as e:
+        log.warning(f"AISetupScorer update skipped: {_short_err(e)}")
+
+    sig_key = _make_setup_key(symbol, side)
+    sigs = ai_learning_state.setdefault("loss_signatures", {})
+    entry = sigs.setdefault(sig_key, {"losses": 0, "wins": 0, "blocked_until_ts": 0.0})
+
+    now_ts = time.time()
+    if is_win:
+        entry["wins"] = int(entry.get("wins", 0)) + 1
+        entry["losses"] = max(0, int(entry.get("losses", 0)) - 1)
+        if int(entry.get("losses", 0)) == 0:
+            entry["blocked_until_ts"] = 0.0
+    else:
+        entry["losses"] = int(entry.get("losses", 0)) + 1
+        if int(entry["losses"]) >= 2:
+            entry["blocked_until_ts"] = now_ts + (6 * 3600)
+            log.warning(
+                f"[AI Guard] Blocking {sig_key} for 6h after {entry['losses']} losses."
+            )
+
+    _save_ai_learning_state(ai_learning_state)
+
+
+def _is_blocked_by_ai_memory(symbol: str, side: str) -> tuple[bool, str]:
+    sig_key = _make_setup_key(symbol, side)
+    entry = (ai_learning_state.get("loss_signatures") or {}).get(sig_key)
+    if not entry:
+        return False, "OK"
+    blocked_until = float(entry.get("blocked_until_ts") or 0.0)
+    if blocked_until > time.time():
+        mins_left = int((blocked_until - time.time()) // 60)
+        return True, f"AI_LOSS_MEMORY_BLOCK ({sig_key}, {mins_left}m left)"
+    return False, "OK"
 
 
 def send_telegram_message(text: str) -> None:
@@ -106,7 +223,7 @@ def send_telegram_message(text: str) -> None:
         with urllib_request.urlopen(req, timeout=4.0):
             pass
     except Exception as e:
-        log.warning(f"Telegram send error: {e}")
+        log.warning(f"Telegram send error: {_short_err(e)}")
 
 
 def record_telemetry(event: dict[str, Any]) -> None:
@@ -116,11 +233,59 @@ def record_telemetry(event: dict[str, Any]) -> None:
         with TELEMETRY_PATH.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
     except Exception as e:
-        log.warning(f"Telemetry write error: {e}")
+        log.warning(f"Telemetry write error: {_short_err(e)}")
+
+
+def _consecutive_losses() -> int:
+    streak = 0
+    for won in reversed(recent_trade_outcomes):
+        if not won:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _compute_drawdown_throttle() -> tuple[float, int, float]:
+    """Return (risk_multiplier, max_allowed_positions, min_prob_gate) based on recent performance."""
+    consec_losses = _consecutive_losses()
+    recent_slice = recent_trade_outcomes[-10:]
+    win_rate = (sum(1 for w in recent_slice if w) / len(recent_slice)) if recent_slice else 0.55
+
+    if consec_losses >= 3 or (len(recent_slice) >= 6 and win_rate < 0.35):
+        return 0.25, 1, max(ALPHA_MIN_PROB, 0.65)
+    if consec_losses >= 2 or (len(recent_slice) >= 6 and win_rate < 0.45):
+        return 0.50, min(MAX_OPEN_POSITIONS, 2), max(ALPHA_MIN_PROB, 0.60)
+    return 1.0, MAX_OPEN_POSITIONS, ALPHA_MIN_PROB
+
+
+def _passes_alpha_quality_gate(sig: dict[str, Any]) -> tuple[bool, str]:
+    """Filter out weak or overly stretched setups before placing orders."""
+    _, _, min_prob = _compute_drawdown_throttle()
+    score = int(sig.get("score") or sig.get("confluence_score") or 3)
+    if score < ALPHA_MIN_SCORE:
+        return False, f"ALPHA_LOW_SCORE (score={score} < {ALPHA_MIN_SCORE})"
+
+    ema_ext = float(sig.get("ema_extension_atr") or 0.5)
+    if ema_ext > 1.25:
+        return False, f"ALPHA_STRETCHED_ENTRY (ema_extension_atr={ema_ext:.2f} > 1.25)"
+
+    features = {
+        "adx": float(sig.get("adx") or 26.0),
+        "impulse_ratio": float(sig.get("impulse_ratio") or 1.2),
+        "volume_ratio": float(sig.get("volume_ratio") or 1.1),
+        "ema_extension_atr": ema_ext,
+        "spread_atr_ratio": float(sig.get("spread_atr_ratio") or 0.05),
+        "trend_aligned": bool(sig.get("trend_aligned", True)),
+    }
+    prob = _score_setup_prob(features)
+    if prob < min_prob:
+        return False, f"ALPHA_LOW_PROB (prob={prob:.2f} < {min_prob:.2f})"
+    return True, "OK"
 
 
 def _compute_ai_size_multiplier(sig: dict[str, Any]) -> float:
-    """Scale order size gently (0.5x to 1.25x) using AI setup score and confluence."""
+    """Scale order size using AI setup score, confluence, and rolling drawdown throttle."""
     score = int(sig.get("score") or sig.get("confluence_score") or 2)
     features = {
         "adx": float(sig.get("adx") or 26.0),
@@ -130,14 +295,12 @@ def _compute_ai_size_multiplier(sig: dict[str, Any]) -> float:
         "spread_atr_ratio": float(sig.get("spread_atr_ratio") or 0.05),
         "trend_aligned": bool(sig.get("trend_aligned", True)),
     }
-    try:
-        prob = float(ai_scorer.score_setup(features))
-    except Exception:
-        prob = 0.55
+    prob = _score_setup_prob(features)
 
     prob_factor = max(0.60, min(1.25, prob / 0.55))
     score_bonus = 1.10 if score >= 4 else (1.0 if score >= 3 else 0.85)
-    return round(max(0.50, min(1.25, prob_factor * score_bonus)), 3)
+    dd_mult, _, _ = _compute_drawdown_throttle()
+    return round(max(0.15, min(1.25, prob_factor * score_bonus * dd_mult)), 3)
 
 
 def _step_decimals(step: float) -> int:
@@ -220,7 +383,7 @@ def compute_suitable_crypto_qty(
         target_qty = CRYPTO_QTY
 
     min_notional_qty = (min_cost * 1.05) / entry_px if min_cost > 0 else 0.0
-    target_qty = max(CRYPTO_QTY, min_amt, min_notional_qty, target_qty)
+    target_qty = max(min_amt, min_notional_qty, target_qty)
     target_qty = min(target_qty, max_amt)
     return float(exchange.amount_to_precision(symbol_ccxt, target_qty))
 
@@ -248,9 +411,12 @@ def _resolve_crypto_symbol(exchange: Any, ex_name: str, symbol_raw: str) -> str 
 def _extract_usdt_balance(bal: Any) -> tuple[float, float]:
     if not isinstance(bal, dict):
         return 0.0, 0.0
-    usdt_info = bal.get("USDT") if isinstance(bal.get("USDT"), dict) else {}
-    total_dict = bal.get("total") if isinstance(bal.get("total"), dict) else {}
-    free_dict = bal.get("free") if isinstance(bal.get("free"), dict) else {}
+    raw_usdt = bal.get("USDT")
+    usdt_info: dict[str, Any] = raw_usdt if isinstance(raw_usdt, dict) else {}
+    raw_total = bal.get("total")
+    total_dict: dict[str, Any] = raw_total if isinstance(raw_total, dict) else {}
+    raw_free = bal.get("free")
+    free_dict: dict[str, Any] = raw_free if isinstance(raw_free, dict) else {}
 
     total_val = float(usdt_info.get("total") or total_dict.get("USDT") or 0.0)
     free_val = float(usdt_info.get("free") or free_dict.get("USDT") or total_val)
@@ -286,7 +452,7 @@ def sync_and_report_capital(
                     }
                 ).execute()
         except Exception as e:
-            log.warning(f"MT5 balance sync error: {e}")
+            log.warning(f"MT5 balance sync error: {_short_err(e)}")
 
     for ex_name, exchange in exchanges_dict.items():
         try:
@@ -307,7 +473,7 @@ def sync_and_report_capital(
                 }
             ).execute()
         except Exception as e:
-            log.warning(f"{ex_name} balance sync error: {e}")
+            log.warning(f"{ex_name} balance sync error: {_short_err(e)}")
 
     if snapshots:
         latest_venue_capital.update(snapshots)
@@ -348,23 +514,70 @@ def is_execution_window_active(asset_type: str = "FOREX") -> tuple[bool, str]:
     return True, "24/5 Forex Window Active"
 
 
-def check_daily_pnl_limits() -> tuple[bool, str, float]:
-    if not MT5_AVAILABLE or mt5 is None:
-        return True, "OK", 0.0
-    term_info = mt5.terminal_info()
-    if not term_info or not term_info.connected:
-        return True, "OK", 0.0
-    now = datetime.now()
-    start_of_day = datetime.combine(now.date(), dt_time.min)
-    deals = mt5.history_deals_get(start_of_day, now)
-    if deals is None:
-        return True, "OK", 0.0
-    daily_net = sum(
-        deal.profit + deal.swap + deal.commission
-        for deal in deals
-        if deal.entry == mt5.DEAL_ENTRY_OUT
+def reconcile_closed_crypto_trades(exchanges_dict: dict[str, Any]) -> float:
+    """Sync today's realized crypto PnL and record outcomes for adaptive AI learning & throttling."""
+    global crypto_realized_pnl_today, crypto_pnl_day_utc
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if crypto_pnl_day_utc != today_utc:
+        crypto_pnl_day_utc = today_utc
+        crypto_realized_pnl_today = 0.0
+
+    start_of_day_ms = int(
+        datetime.combine(
+            datetime.now(timezone.utc).date(), dt_time.min, tzinfo=timezone.utc
+        ).timestamp()
+        * 1000
     )
-    daily_net = round(daily_net, 2)
+    for ex_name, exchange in exchanges_dict.items():
+        try:
+            trades = exchange.fetch_my_trades(since=start_of_day_ms)
+            for t in trades or []:
+                tid = f"{ex_name}_{t.get('id') or t.get('timestamp')}_{t.get('symbol')}"
+                if tid in seen_crypto_trade_ids:
+                    continue
+                realized = float((t.get("info") or {}).get("realizedPnl") or 0.0)
+                if realized == 0.0:
+                    continue
+                seen_crypto_trade_ids.add(tid)
+                crypto_realized_pnl_today = round(crypto_realized_pnl_today + realized, 2)
+                is_win = realized > 0.0
+                side = str(t.get("side") or "BUY").upper()
+                _learn_from_closed_trade(
+                    symbol=str(t.get("symbol") or ex_name),
+                    side=side,
+                    pnl=realized,
+                )
+                risk_mgr.record_trade_result(
+                    symbol=str(t.get("symbol") or ex_name),
+                    is_win=is_win,
+                    loss_tag=(
+                        "NONE"
+                        if is_win
+                        else AILossDiagnostics.classify_loss({"max_favorable_r": 0.0})
+                    ),
+                    pnl=realized,
+                )
+        except Exception as e:
+            log.debug(f"[{ex_name}] Crypto trade sync skipped: {_short_err(e)}")
+    return crypto_realized_pnl_today
+
+
+def check_daily_pnl_limits(exchanges_dict: dict[str, Any] | None = None) -> tuple[bool, str, float]:
+    daily_net = reconcile_closed_crypto_trades(exchanges_dict or {})
+    if MT5_AVAILABLE and mt5 is not None:
+        term_info = mt5.terminal_info()
+        if term_info and term_info.connected:
+            now = datetime.now()
+            start_of_day = datetime.combine(now.date(), dt_time.min)
+            deals = mt5.history_deals_get(start_of_day, now)
+            if deals:
+                mt5_net = sum(
+                    deal.profit + deal.swap + deal.commission
+                    for deal in deals
+                    if deal.entry == mt5.DEAL_ENTRY_OUT
+                )
+                daily_net = round(daily_net + mt5_net, 2)
+
     if daily_net >= DAILY_PROFIT_TARGET_USD:
         return False, f"DAILY_TARGET_LOCKED (+${daily_net:.2f})", daily_net
     if daily_net <= DAILY_MAX_LOSS_CAP_USD:
@@ -394,6 +607,21 @@ def reconcile_closed_mt5_deals() -> bool:
 
             net_pnl = float(deal.profit + deal.swap + deal.commission)
             is_win = net_pnl > 0.0
+            side = "BUY" if getattr(deal, "type", 0) == 0 else "SELL"
+            features = {
+                "adx": 26.0,
+                "impulse_ratio": 1.2,
+                "volume_ratio": 1.1,
+                "ema_extension_atr": 0.6 if is_win else 1.4,
+                "spread_atr_ratio": 0.05,
+                "trend_aligned": True,
+            }
+            _learn_from_closed_trade(
+                symbol=str(deal.symbol),
+                side=side,
+                pnl=net_pnl,
+                features=features,
+            )
             loss_tag = (
                 AILossDiagnostics.classify_loss({"max_favorable_r": 0.0})
                 if not is_win
@@ -405,19 +633,8 @@ def reconcile_closed_mt5_deals() -> bool:
                 loss_tag=loss_tag,
                 pnl=net_pnl,
             )
-            ai_scorer.update_from_outcome(
-                {
-                    "adx": 26.0,
-                    "impulse_ratio": 1.2,
-                    "volume_ratio": 1.1,
-                    "ema_extension_atr": 0.6 if is_win else 1.4,
-                    "spread_atr_ratio": 0.05,
-                    "trend_aligned": True,
-                },
-                is_win=is_win,
-            )
     except Exception as e:
-        log.error(f"Closed deal reconciliation error: {e}")
+        log.error(f"Closed deal reconciliation error: {_short_err(e)}")
     return reconciled_any
 
 
@@ -441,7 +658,7 @@ def build_real_weekly_performance_report(
         if scan_res.data:
             setups_scanned = len(scan_res.data)
     except Exception as e:
-        log.error(f"Weekly report Supabase scan count error: {e}")
+        log.error(f"Weekly report Supabase scan count error: {_short_err(e)}")
 
     closed_pnls: list[float] = []
     if MT5_AVAILABLE and mt5 is not None:
@@ -454,7 +671,7 @@ def build_real_weekly_performance_report(
                         if d.entry == mt5.DEAL_ENTRY_OUT:
                             closed_pnls.append(float(d.profit + d.swap + d.commission))
         except Exception as e:
-            log.error(f"Weekly report MT5 deals error: {e}")
+            log.error(f"Weekly report MT5 deals error: {_short_err(e)}")
 
     since_ms = int(week_start_utc.timestamp() * 1000)
     for ex_name, exchange in exchanges_dict.items():
@@ -465,7 +682,7 @@ def build_real_weekly_performance_report(
                 if realized != 0.0:
                     closed_pnls.append(realized)
         except Exception as e:
-            log.error(f"Weekly report {ex_name} trades error: {e}")
+            log.error(f"Weekly report {ex_name} trades error: {_short_err(e)}")
 
     total_closed = len(closed_pnls)
     wins = sum(1 for pnl in closed_pnls if pnl > 0)
@@ -524,7 +741,7 @@ def check_latency_watchdog(mt5_active: bool) -> bool:
                 log.info("MT5 Successfully Reconnected!")
                 return True
         except Exception as e:
-            log.error(f"MT5 auto-reconnection failed: {e}")
+            log.error(f"MT5 auto-reconnection failed: {_short_err(e)}")
         return False
     return True
 
@@ -559,7 +776,7 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
             exchanges["BINANCE"] = ex
             log.info("Connected to Binance Futures Demo successfully.")
         except Exception as e:
-            log.error(f"Binance initialization failed: {e}")
+            log.error(f"Binance initialization failed: {_short_err(e)}")
     if BITGET_API_KEY and BITGET_SECRET:
         try:
             ex = ccxt.bitget(
@@ -577,7 +794,7 @@ def initialize_crypto_exchanges() -> dict[str, Any]:
             exchanges["BITGET"] = ex
             log.info("Connected to Bitget Demo successfully.")
         except Exception as e:
-            log.error(f"Bitget initialization failed: {e}")
+            log.error(f"Bitget initialization failed: {_short_err(e)}")
     return exchanges
 
 
@@ -668,7 +885,7 @@ def manage_active_mt5_positions_with_trailing_stop() -> None:
                 if result and result.retcode == mt5.TRADE_RETCODE_DONE:
                     log.info(f"[MT5 Two-Stage Trail] #{ticket} ({symbol}) SL moved to: {new_sl}")
     except Exception as e:
-        log.error(f"Error in MT5 trailing stop manager: {e}")
+        log.error(f"Error in MT5 trailing stop manager: {_short_err(e)}")
 
 
 def _fetch_open_crypto_positions(ex_name: str, exchange: Any) -> list[dict[str, Any]]:
@@ -700,7 +917,7 @@ def _fetch_open_crypto_positions(ex_name: str, exchange: Any) -> list[dict[str, 
             p for p in (raw_positions or []) if abs(float(p.get("contracts") or 0.0)) > 0
         ]
     except Exception as e:
-        log.warning(f"[{ex_name}] Trailing position fetch skipped ({type(e).__name__}): {e}")
+        log.warning(f"[{ex_name}] Trailing position fetch skipped ({_short_err(e)})")
         return []
 
 
@@ -725,17 +942,18 @@ def _place_crypto_protective_sl_tp(
         sl_placed = False
         last_sl_err: Exception | None = None
         for sl_params in (
-            {"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
             {"stopPrice": sl_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+            {"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
         ):
             try:
-                exchange.create_order(
+                resp = exchange.create_order(
                     symbol=symbol_ccxt,
-                    type="STOP_MARKET",
+                    type="stop_market",
                     side=close_side,
                     amount=qty,
                     params=sl_params,
                 )
+                log.info(f"[BINANCE] SL order placed ({sl_params}): id={resp.get('id')} px={sl_px}")
                 sl_placed = True
                 break
             except Exception as e:
@@ -746,17 +964,18 @@ def _place_crypto_protective_sl_tp(
         tp_placed = False
         last_tp_err: Exception | None = None
         for tp_params in (
-            {"stopPrice": tp_px, "closePosition": True, "workingType": "MARK_PRICE"},
             {"stopPrice": tp_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+            {"stopPrice": tp_px, "closePosition": True, "workingType": "MARK_PRICE"},
         ):
             try:
-                exchange.create_order(
+                resp = exchange.create_order(
                     symbol=symbol_ccxt,
-                    type="TAKE_PROFIT_MARKET",
+                    type="take_profit_market",
                     side=close_side,
                     amount=qty,
                     params=tp_params,
                 )
+                log.info(f"[BINANCE] TP order placed ({tp_params}): id={resp.get('id')} px={tp_px}")
                 tp_placed = True
                 break
             except Exception as e:
@@ -771,24 +990,26 @@ def _place_crypto_protective_sl_tp(
             "reduceOnly": True,
         }
         try:
-            exchange.create_order(
+            resp = exchange.create_order(
                 symbol=symbol_ccxt,
                 type="stop_market",
                 side=close_side,
                 amount=qty,
                 params={**base_params, "stopPrice": sl_px, "triggerPrice": sl_px},
             )
+            log.info(f"[BITGET] SL order placed: id={resp.get('id')} px={sl_px}")
         except Exception as e:
             warnings.append(f"SL_FAILED: {e}")
 
         try:
-            exchange.create_order(
+            resp = exchange.create_order(
                 symbol=symbol_ccxt,
                 type="take_profit_market",
                 side=close_side,
                 amount=qty,
                 params={**base_params, "stopPrice": tp_px, "triggerPrice": tp_px},
             )
+            log.info(f"[BITGET] TP order placed: id={resp.get('id')} px={tp_px}")
         except Exception as e:
             warnings.append(f"TP_FAILED: {e}")
 
@@ -817,7 +1038,7 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                 )
                 try:
                     open_orders = exchange.fetch_open_orders(symbol, params=order_params)
-                except TypeError:
+                except Exception:
                     open_orders = exchange.fetch_open_orders(symbol)
 
                 stop_orders = [
@@ -858,7 +1079,7 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                     if ex_name == "BINANCE":
                         sl_params = {
                             "stopPrice": new_sl,
-                            "closePosition": True,
+                            "reduceOnly": True,
                             "workingType": "MARK_PRICE",
                         }
                     else:
@@ -871,20 +1092,28 @@ def manage_active_crypto_positions_with_trailing_stop(exchanges_dict: dict[str, 
                         }
                     exchange.create_order(
                         symbol,
-                        "STOP_MARKET" if ex_name == "BINANCE" else "stop_market",
+                        "stop_market",
                         close_side,
                         contracts,
                         params=sl_params,
                     )
                     log.info(f"[{ex_name} Two-Stage Trail] {symbol} SL moved to: {new_sl}")
         except Exception as e:
-            log.error(f"Error in {ex_name} crypto trailing manager: {e}")
+            log.warning(f"Error in {ex_name} crypto trailing manager: {_short_err(e)}")
 
 
 def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) -> tuple[bool, str]:
     allowed, window_msg = is_execution_window_active(asset_type="CRYPTO")
     if not allowed:
         return False, f"WINDOW_LOCK: {window_msg}"
+
+    pnl_allowed, pnl_reason, _ = check_daily_pnl_limits(exchanges_dict)
+    if not pnl_allowed:
+        return False, pnl_reason
+
+    alpha_ok, alpha_reason = _passes_alpha_quality_gate(sig)
+    if not alpha_ok:
+        return False, alpha_reason
 
     target_exchange = str(sig.get("exchange") or "BINANCE").upper()
     exchange = exchanges_dict.get(target_exchange)
@@ -893,6 +1122,10 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
 
     try:
         symbol_raw = str(sig["symbol"]).upper()
+        ai_blocked, ai_block_reason = _is_blocked_by_ai_memory(symbol_raw, str(sig["action"]))
+        if ai_blocked:
+            return False, ai_block_reason
+
         symbol_ccxt = _resolve_crypto_symbol(exchange, target_exchange, symbol_raw)
         if not symbol_ccxt:
             return False, f"SYMBOL_NOT_FOUND_CCXT_{symbol_raw}"
@@ -900,6 +1133,11 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
         on_cd, cd_msg = risk_mgr.is_symbol_on_cooldown(symbol_raw)
         if on_cd:
             return False, f"COOLDOWN_ACTIVE: {cd_msg}"
+
+        _, max_pos_allowed, _ = _compute_drawdown_throttle()
+        all_open_pos = _fetch_open_crypto_positions(target_exchange, exchange)
+        if len(all_open_pos) >= max_pos_allowed:
+            return False, f"CRYPTO_MAX_POSITIONS ({len(all_open_pos)}/{max_pos_allowed})"
 
         try:
             pos_params = (
@@ -1022,15 +1260,19 @@ def execute_crypto_order(exchanges_dict: dict[str, Any], sig: dict[str, Any]) ->
                 f"⚠️ [{target_exchange}] {symbol_ccxt} opened WITHOUT full SL/TP: {warn_msg}"
             )
         else:
-            log.info(f"[{target_exchange}] Protective SL={sl_px} & TP={tp_px} attached for {symbol_ccxt}")
+            log.info(
+                f"[{target_exchange}] Protective SL={sl_px} & TP={tp_px} attached for {symbol_ccxt}"
+            )
 
         return True, order_id
     except Exception as e:
-        log.error(f"[{target_exchange}] Crypto order error for {sig.get('symbol')}: {e}")
+        log.error(f"[{target_exchange}] Crypto order error for {sig.get('symbol')}: {_short_err(e)}")
         return False, str(e)
 
 
-def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
+def execute_forex_order(
+    sig: dict[str, Any], exchanges_dict: dict[str, Any] | None = None
+) -> tuple[bool, str]:
     if not MT5_AVAILABLE or mt5 is None:
         return False, "MT5_NOT_AVAILABLE_ON_PLATFORM"
 
@@ -1038,11 +1280,19 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
     if not allowed:
         return False, f"WINDOW_LOCK: {window_msg}"
 
-    pnl_allowed, pnl_reason, _ = check_daily_pnl_limits()
+    pnl_allowed, pnl_reason, _ = check_daily_pnl_limits(exchanges_dict)
     if not pnl_allowed:
         return False, pnl_reason
 
+    alpha_ok, alpha_reason = _passes_alpha_quality_gate(sig)
+    if not alpha_ok:
+        return False, alpha_reason
+
     symbol_raw = str(sig["symbol"]).upper()
+    ai_blocked, ai_block_reason = _is_blocked_by_ai_memory(symbol_raw, str(sig["action"]))
+    if ai_blocked:
+        return False, ai_block_reason
+
     on_cd, cd_msg = risk_mgr.is_symbol_on_cooldown(symbol_raw)
     if on_cd:
         return False, f"COOLDOWN_ACTIVE: {cd_msg}"
@@ -1061,9 +1311,18 @@ def execute_forex_order(sig: dict[str, Any]) -> tuple[bool, str]:
     if pair_positions and len(pair_positions) > 0:
         return False, f"DUPLICATE_POSITION_{broker_symbol}"
 
-    total_positions = mt5.positions_get()
-    if total_positions and len(total_positions) >= MAX_OPEN_POSITIONS:
-        return False, f"MAX_POSITIONS_REACHED ({len(total_positions)}/{MAX_OPEN_POSITIONS})"
+    total_positions = mt5.positions_get() or []
+    _, max_pos_allowed, _ = _compute_drawdown_throttle()
+    if len(total_positions) >= max_pos_allowed:
+        return False, f"MAX_POSITIONS_REACHED ({len(total_positions)}/{max_pos_allowed})"
+
+    active_currencies = {str(p.symbol)[:3] for p in total_positions} | {
+        str(p.symbol)[3:6] for p in total_positions
+    }
+    if len(symbol_raw) >= 6 and (
+        symbol_raw[:3] in active_currencies or symbol_raw[3:6] in active_currencies
+    ):
+        return False, f"CORRELATED_EXPOSURE_BLOCKED ({symbol_raw})"
 
     tick = mt5.symbol_info_tick(broker_symbol)
     if not tick:
@@ -1187,6 +1446,7 @@ def run_dual_executor() -> None:
             if mt5_active:
                 closed_any = reconcile_closed_mt5_deals()
                 manage_active_mt5_positions_with_trailing_stop()
+            reconcile_closed_crypto_trades(exchanges_dict)
             manage_active_crypto_positions_with_trailing_stop(exchanges_dict)
 
             if closed_any or (time.monotonic() - last_balance_sync_ts) >= BALANCE_SYNC_INTERVAL_SEC:
@@ -1232,7 +1492,7 @@ def run_dual_executor() -> None:
                 if asset_type == "CRYPTO":
                     success, outcome = execute_crypto_order(exchanges_dict, sig)
                 elif mt5_active:
-                    success, outcome = execute_forex_order(sig)
+                    success, outcome = execute_forex_order(sig, exchanges_dict)
                 else:
                     supabase.table("trade_signals").update({"status": "PENDING"}).eq(
                         "id", sig_id
@@ -1273,10 +1533,10 @@ def run_dual_executor() -> None:
             break
         except Exception as err:
             if _is_transient_net_err(err):
-                log.warning(f"Transient network/API blip in executor loop: {err}")
+                log.warning(f"Transient network/API blip in executor loop: {_short_err(err)}")
                 time.sleep(8)
             else:
-                log.error(f"Executor loop exception: {err}")
+                log.error(f"Executor loop exception: {_short_err(err)}")
                 time.sleep(5)
 
 
